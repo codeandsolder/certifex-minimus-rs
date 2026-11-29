@@ -14,7 +14,7 @@ clap = { version = "4.6.7", features = ["derive"] }
 fastrand = "2.5.0"
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "time", "x509-parser"] }
 pem = "4.0.0"
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "7c0668c3b3e137f233c0aaee132028ab39572dbd", features = ["json", "query"] }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "c1b2d205f9793fe851b6bfe86fcc2a54b1fda87a", features = ["json", "query"] }
 bytes = "1"
 http = "1"
 rustls-pki-types = "1.15.1"
