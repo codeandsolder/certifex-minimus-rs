@@ -13,6 +13,7 @@ use crate::telemetry::Telemetry;
 use btls::{
     pkey::PKey,
     ssl::{AlpnError, Ssl, SslAcceptor, SslMethod, SslVersion, select_next_proto},
+    stack::Stack,
     x509::X509,
 };
 use bytes::Bytes;
@@ -152,14 +153,11 @@ impl ProxyState {
         let key = PKey::private_key_from_pem(key_pem.as_bytes())?;
         let mut config = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
         config.set_min_proto_version(Some(SslVersion::TLS1_2))?;
-        let mut certificates = certificates.into_iter();
-        let leaf = certificates
-            .next()
-            .ok_or(ProxyError::EmptyCertificateChain)?;
-        config.set_certificate(&leaf)?;
+        let mut chain = Stack::new()?;
         for certificate in certificates {
-            config.add_extra_chain_cert(certificate)?;
+            chain.push(certificate)?;
         }
+        config.set_certificate_chain(&chain)?;
         config.set_private_key(&key)?;
         config.check_private_key()?;
         config.set_alpn_select_callback(|_, offered| {
