@@ -114,6 +114,8 @@ impl AcmeIssuer {
         let credentials_path = state_dir.join("acme-account.json");
         let client = wreq::Client::builder()
             .redirect(wreq::redirect::Policy::none())
+            .connect_timeout(super::UPSTREAM_CONNECT_TIMEOUT)
+            .timeout(super::UPSTREAM_REQUEST_TIMEOUT)
             .no_gzip()
             .no_brotli()
             .no_deflate()
@@ -121,26 +123,29 @@ impl AcmeIssuer {
             .build()
             .map_err(|error| InstantAcmeError::Other(Box::new(error)))?;
         let builder = Account::builder_with_http(Box::new(AcmeTransport(client)));
-        let account = if credentials_path.exists() {
-            let credentials =
-                serde_json::from_slice::<AccountCredentials>(&fs::read(&credentials_path).await?)?;
-            builder.from_credentials(credentials).await?
-        } else {
-            let contact = email.map(|value| format!("mailto:{value}"));
-            let contacts = contact.as_deref().into_iter().collect::<Vec<_>>();
-            let (account, credentials) = builder
-                .create(
-                    &NewAccount {
-                        contact: &contacts,
-                        terms_of_service_agreed: true,
-                        only_return_existing: false,
-                    },
-                    directory_url.to_owned(),
-                    None,
-                )
-                .await?;
-            write_secret_json(&credentials_path, &credentials).await?;
-            account
+        let account = match fs::read(&credentials_path).await {
+            Ok(bytes) => {
+                let credentials = serde_json::from_slice::<AccountCredentials>(&bytes)?;
+                builder.from_credentials(credentials).await?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let contact = email.map(|value| format!("mailto:{value}"));
+                let contacts = contact.as_deref().into_iter().collect::<Vec<_>>();
+                let (account, credentials) = builder
+                    .create(
+                        &NewAccount {
+                            contact: &contacts,
+                            terms_of_service_agreed: true,
+                            only_return_existing: false,
+                        },
+                        directory_url.to_owned(),
+                        None,
+                    )
+                    .await?;
+                write_secret_json(&credentials_path, &credentials).await?;
+                account
+            }
+            Err(error) => return Err(error.into()),
         };
 
         Ok(Self {
@@ -172,11 +177,7 @@ impl AcmeIssuer {
         let replacement_leaf = replaces_certificate_chain_pem
             .map(leaf_certificate_der)
             .transpose()?;
-        let replacement_id = replacement_leaf
-            .as_ref()
-            .map(CertificateIdentifier::try_from)
-            .transpose()
-            .map_err(AcmeError::Certificate)?;
+        let replacement_id = replacement_leaf.as_ref().and_then(ari_certificate_id);
 
         let mut order = if let Some(replacement_id) = replacement_id {
             let replacement_order = NewOrder::new(&identifiers).replaces(replacement_id);
@@ -291,9 +292,11 @@ impl AcmeIssuer {
                 let start = info.suggested_window.start.unix_timestamp();
                 let end = info.suggested_window.end.unix_timestamp();
                 if end <= start {
-                    return Err(AcmeError::Certificate(
-                        "ARI suggested renewal window is empty".to_owned(),
-                    ));
+                    warn!(
+                        start,
+                        end, "ACME returned an invalid ARI window; retaining safe renewal schedule"
+                    );
+                    return Ok(deferred_ari_schedule(previous, fallback, now));
                 }
                 let renew_after = if start <= now {
                     now
@@ -316,9 +319,7 @@ impl AcmeIssuer {
             Err(InstantAcmeError::Unsupported(_)) => Ok(fallback),
             Err(error) => {
                 warn!(%error, "failed to refresh ACME ARI; retaining safe renewal schedule");
-                let mut schedule = previous.cloned().unwrap_or(fallback);
-                schedule.ari_check_after = Some(add_duration(now, ARI_RETRY_AFTER_ERROR));
-                Ok(schedule)
+                Ok(deferred_ari_schedule(previous, fallback, now))
             }
         }
     }
@@ -330,6 +331,16 @@ impl AcmeIssuer {
             }
         }
     }
+}
+
+fn deferred_ari_schedule(
+    previous: Option<&RenewalSchedule>,
+    fallback: RenewalSchedule,
+    now: i64,
+) -> RenewalSchedule {
+    let mut schedule = previous.cloned().unwrap_or(fallback);
+    schedule.ari_check_after = Some(add_duration(now, ARI_RETRY_AFTER_ERROR));
+    schedule
 }
 
 fn is_already_replaced(error: &InstantAcmeError) -> bool {

@@ -18,14 +18,14 @@ use btls::{
 };
 use bytes::Bytes;
 use certifex_core::{ConfigError, FanoutConfig, NodeConfig, TcpRangeRoute};
-use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use futures_util::TryStreamExt;
+use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::{
     Method, Request, Response, StatusCode, Uri, Version,
-    body::Incoming,
+    body::{Frame, Incoming},
     header::{
-        ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName,
-        HeaderValue, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING,
-        UPGRADE,
+        ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
+        PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
     },
     service::service_fn,
 };
@@ -40,6 +40,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
 };
+use tokio_util::io::ReaderStream;
 use tracing::{debug, info, warn};
 
 const FORWARDED: HeaderName = HeaderName::from_static("forwarded");
@@ -187,6 +188,7 @@ impl ProxyState {
         let listener = TcpListener::bind(address).await?;
         let mut connector = HttpConnector::new();
         connector.enforce_http(true);
+        connector.set_connect_timeout(Some(TCP_CONNECT_TIMEOUT));
         let mut client_builder = Client::builder(TokioExecutor::new());
         client_builder.set_host(false);
         let client = client_builder.build(connector);
@@ -320,18 +322,9 @@ async fn proxy_request(
 
     let response = match route {
         Route::Http(port) => {
-            proxy_http_request(
-                request,
-                peer,
-                client,
-                authority,
-                host.clone(),
-                port,
-                telemetry.clone(),
-            )
-            .await
+            proxy_http_request(request, peer, client, authority, &host, port, &telemetry).await
         }
-        Route::Fanout(fanout) => fanout_request(request, host.clone(), fanout.as_ref()).await,
+        Route::Fanout(fanout) => fanout_request(request, &host, fanout.as_ref()).await,
     };
     telemetry.request(&host, response.status().as_u16());
     Ok(response)
@@ -342,9 +335,9 @@ async fn proxy_http_request(
     peer: SocketAddr,
     client: BackendClient,
     authority: String,
-    host: String,
+    host: &str,
     port: u16,
-    telemetry: Telemetry,
+    telemetry: &Telemetry,
 ) -> Response<ProxyBody> {
     let frontend_upgrade =
         has_upgrade_headers(request.headers()).then(|| hyper::upgrade::on(&mut request));
@@ -376,7 +369,7 @@ async fn proxy_http_request(
                 tokio::spawn(tunnel_upgrade(
                     frontend_upgrade,
                     backend_upgrade,
-                    host.clone(),
+                    host.to_owned(),
                 ));
             }
             let status = response.status();
@@ -389,7 +382,7 @@ async fn proxy_http_request(
             )
         }
         Err(error) => {
-            telemetry.backend_failed(&host);
+            telemetry.backend_failed(host);
             warn!(%host, port, %error, "backend request failed");
             text_response(StatusCode::BAD_GATEWAY, "backend unavailable\n")
         }
@@ -398,12 +391,12 @@ async fn proxy_http_request(
 
 async fn fanout_request(
     mut request: Request<Incoming>,
-    host: String,
+    host: &str,
     fanout: &FanoutConfig,
 ) -> Response<ProxyBody> {
     let path = request.uri().path();
     if let Some(route) = fanout.files.iter().find(|route| route.path == path) {
-        return file_response(request.method(), route.source.as_path(), &host, path).await;
+        return file_response(request.method(), route.source.as_path(), host, path).await;
     }
 
     if request.method() != Method::CONNECT {
@@ -432,7 +425,7 @@ async fn fanout_request(
     };
 
     let frontend = hyper::upgrade::on(&mut request);
-    tokio::spawn(tunnel_connect(frontend, backend, host, port));
+    tokio::spawn(tunnel_connect(frontend, backend, host.to_owned(), port));
     empty_response(StatusCode::OK)
 }
 
@@ -450,20 +443,22 @@ async fn file_response(
         return response;
     }
 
-    let contents = match fs::read(source).await {
-        Ok(contents) => contents,
+    let file = match open_fanout_file(source).await {
+        Ok(file) => file,
         Err(error) => {
             warn!(%host, path = %route_path, source = %source.display(), %error, "fanout file unavailable");
             return text_response(StatusCode::BAD_GATEWAY, "file unavailable\n");
         }
     };
-    let content_length = contents.len();
+    // A configured file may change while it is being served or report a
+    // synthetic size (e.g. procfs). Stream until EOF instead of guessing
+    // Content-Length or buffering the entire representation.
     let body = if method == Method::HEAD {
-        Bytes::new()
+        file_body(futures_util::stream::empty())
     } else {
-        Bytes::from(contents)
+        file_body(ReaderStream::new(file).map_ok(Frame::data))
     };
-    let mut response = bytes_response(StatusCode::OK, body);
+    let mut response = Response::new(body);
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -475,10 +470,26 @@ async fn file_response(
             .headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
-    if let Ok(value) = HeaderValue::from_str(&content_length.to_string()) {
-        response.headers_mut().insert(CONTENT_LENGTH, value);
-    }
     response
+}
+
+async fn open_fanout_file(source: &Path) -> io::Result<fs::File> {
+    if !fs::metadata(source).await?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fanout source is not a regular file",
+        ));
+    }
+    fs::File::open(source).await
+}
+
+fn file_body(
+    frames: impl futures_util::Stream<Item = io::Result<Frame<Bytes>>> + Send + Sync + 'static,
+) -> ProxyBody {
+    BodyExt::map_err(StreamBody::new(frames), |error| -> BoxError {
+        Box::new(error)
+    })
+    .boxed()
 }
 
 fn tcp_port_for_path(fanout: &FanoutConfig, path: &str) -> Option<u16> {
@@ -773,6 +784,51 @@ mod tests {
             headers.get(X_REAL_IP),
             Some(&HeaderValue::from_static("100.64.0.7"))
         );
+    }
+
+    #[tokio::test]
+    async fn fanout_file_get_streams_and_head_has_no_body() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory =
+            std::env::temp_dir().join(format!("certifex-fanout-file-{:016x}", fastrand::u64(..)));
+        fs::create_dir(&directory).await?;
+        let cleanup = std::mem::DropGuard::new(directory, |path| {
+            let _ = std::fs::remove_dir_all(path);
+        });
+        let path = cleanup.join("inventory.json");
+        let contents = b"example inventory".repeat(8192);
+        fs::write(&path, &contents).await?;
+        let get = file_response(&Method::GET, &path, "example.com", "/inventory.json").await;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(
+            get.headers().get(CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/json"))
+        );
+        assert_eq!(
+            get.into_body()
+                .collect()
+                .await
+                .map_err(io::Error::other)?
+                .to_bytes()
+                .as_ref(),
+            contents
+        );
+
+        let head = file_response(&Method::HEAD, &path, "example.com", "/inventory.json").await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(!head.headers().contains_key(hyper::header::CONTENT_LENGTH));
+        assert!(
+            head.into_body()
+                .collect()
+                .await
+                .map_err(io::Error::other)?
+                .to_bytes()
+                .is_empty()
+        );
+
+        let invalid = file_response(&Method::GET, &cleanup, "example.com", "/inventory.json").await;
+        assert_eq!(invalid.status(), StatusCode::BAD_GATEWAY);
+        Ok(())
     }
 
     #[test]
