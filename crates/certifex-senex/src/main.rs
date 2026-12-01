@@ -302,7 +302,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/healthz", get(health))
         .route(
-            "/v1/register",
+            "/v2/register",
             post(register).layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
         )
         .route(
@@ -557,10 +557,7 @@ impl Controller {
                 if let Some(abandoned) = &superseded {
                     self.abandon_unpublished(abandoned).await?;
                 }
-                return Ok(RegistrationResponse {
-                    certificate: None,
-                    handoff_activation: None,
-                });
+                return Ok(RegistrationResponse::Deregistered);
             };
             Some((previous.certificate.clone(), None))
         } else if let Some(previous) = &old
@@ -585,14 +582,13 @@ impl Controller {
         let stored = nodes
             .get(&node_id)
             .ok_or_else(|| ControllerError::InvalidMutation(node_id.clone()))?;
-        let certificate = (!deregistering
-            && installed_generation != Some(stored.certificate.generation))
-        .then(|| stored.certificate.clone());
+        let response = if deregistering {
+            RegistrationResponse::Deregistered
+        } else {
+            RegistrationResponse::reconcile(&stored.certificate, installed_generation)
+        };
         drop(nodes);
-        Ok(RegistrationResponse {
-            certificate,
-            handoff_activation: None,
-        })
+        Ok(response)
     }
 
     async fn certificate_for_registration(

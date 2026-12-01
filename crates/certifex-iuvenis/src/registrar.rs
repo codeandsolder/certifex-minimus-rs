@@ -198,12 +198,12 @@ mod tests {
     async fn request_is_plain_http_json_post() -> Result<(), Box<dyn std::error::Error>> {
         let registration = registration();
         let request = json_request(
-            "http://certifex.example.com:7443/v1/register",
+            "http://certifex.example.com:7443/v2/register",
             &registration,
         )?;
         assert_eq!(request.method(), hyper::Method::POST);
         assert_eq!(request.uri().scheme_str(), Some("http"));
-        assert_eq!(request.uri().path(), "/v1/register");
+        assert_eq!(request.uri().path(), "/v2/register");
         assert_eq!(
             request.headers().get(CONTENT_TYPE),
             Some(&hyper::header::HeaderValue::from_static("application/json"))
@@ -218,22 +218,16 @@ mod tests {
 
     #[tokio::test]
     async fn client_round_trips_registration() -> Result<(), Box<dyn std::error::Error>> {
-        let response_body = serde_json::to_vec(&RegistrationResponse {
-            certificate: None,
-            handoff_activation: None,
-        })?;
+        let response_body = serde_json::to_vec(&RegistrationResponse::Unchanged)?;
         let (address, server) = spawn_response("200 OK", response_body).await?;
         let registration = registration();
-        let endpoint = format!("http://{address}/v1/register");
+        let endpoint = format!("http://{address}/v2/register");
 
         assert_eq!(
             RegistrarClient::new()
                 .register(&endpoint, &registration)
                 .await?,
-            RegistrationResponse {
-                certificate: None,
-                handoff_activation: None,
-            }
+            RegistrationResponse::Unchanged
         );
 
         let request = server
@@ -312,7 +306,7 @@ mod tests {
     async fn client_rejects_oversized_response() -> Result<(), Box<dyn std::error::Error>> {
         let oversized = vec![b'x'; MAX_RESPONSE_BODY_BYTES + 1];
         let (address, server) = spawn_response("200 OK", oversized).await?;
-        let endpoint = format!("http://{address}/v1/register");
+        let endpoint = format!("http://{address}/v2/register");
 
         assert!(
             RegistrarClient::new()

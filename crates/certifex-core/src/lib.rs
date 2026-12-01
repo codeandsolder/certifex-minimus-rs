@@ -102,17 +102,36 @@ pub struct CertificateBundle {
     pub certificate_chain_pem: String,
 }
 
+/// The registrar's complete instruction for the current reconciliation.
+/// A handoff always carries its certificate; its generation is the activation
+/// generation, so those two values cannot disagree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RegistrationResponse {
-    pub certificate: Option<CertificateBundle>,
-    #[serde(default)]
-    pub handoff_activation: Option<HandoffActivationChallenge>,
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RegistrationResponse {
+    Unchanged,
+    Deregistered,
+    Install {
+        certificate: CertificateBundle,
+    },
+    ActivateHandoff {
+        certificate: CertificateBundle,
+        offer_id: String,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HandoffActivationChallenge {
-    pub offer_id: String,
-    pub generation: u64,
+impl RegistrationResponse {
+    /// Returns an installation instruction when the node lacks the current
+    /// generation, otherwise an explicit unchanged response.
+    #[must_use = "the returned action must be sent to the node"]
+    pub fn reconcile(certificate: &CertificateBundle, installed: Option<u64>) -> Self {
+        if installed == Some(certificate.generation) {
+            Self::Unchanged
+        } else {
+            Self::Install {
+                certificate: certificate.clone(),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -686,16 +705,35 @@ mod tests {
     }
 
     #[test]
-    fn registration_response_defaults_handoff_activation_for_old_json()
-    -> Result<(), serde_json::Error> {
-        let response: RegistrationResponse = serde_json::from_str(r#"{"certificate":null}"#)?;
-        assert_eq!(
-            response,
-            RegistrationResponse {
-                certificate: None,
-                handoff_activation: None,
-            }
-        );
+    fn registration_response_disallows_impossible_actions() -> Result<(), serde_json::Error> {
+        for invalid in [
+            r#"{"certificate":null}"#,
+            r#"{"action":"activate_handoff","offer_id":"offer"}"#,
+            r#"{"action":"install","offer_id":"offer"}"#,
+        ] {
+            assert!(serde_json::from_str::<RegistrationResponse>(invalid).is_err());
+        }
+        let certificate = CertificateBundle {
+            generation: 7,
+            hostnames: vec!["service.example.com".to_owned()],
+            certificate_chain_pem: "certificate".to_owned(),
+        };
+        for response in [
+            RegistrationResponse::Unchanged,
+            RegistrationResponse::Deregistered,
+            RegistrationResponse::Install {
+                certificate: certificate.clone(),
+            },
+            RegistrationResponse::ActivateHandoff {
+                certificate,
+                offer_id: "offer".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                serde_json::from_slice::<RegistrationResponse>(&serde_json::to_vec(&response)?)?,
+                response
+            );
+        }
         Ok(())
     }
 

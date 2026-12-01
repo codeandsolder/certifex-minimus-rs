@@ -129,11 +129,9 @@ impl PendingMutation {
             && node.registration.hostnames == desired.hostnames
             && node.registration.tailscale_ip == desired.tailscale_ip
         {
-            return Ok(RegistrationAdmission::Serve(RegistrationResponse {
-                certificate: (desired.installed_generation != Some(node.certificate.generation))
-                    .then(|| node.certificate.clone()),
-                handoff_activation: None,
-            }));
+            return Ok(RegistrationAdmission::Serve(
+                RegistrationResponse::reconcile(&node.certificate, desired.installed_generation),
+            ));
         }
         // A changed request from the same key can replace an intent only
         // before any publication. A prepared journal may already have changed
@@ -891,19 +889,15 @@ mod tests {
         let admission = pending.admit_registration(&desired, Some(&current))?;
         assert!(matches!(
             admission,
-            RegistrationAdmission::Serve(RegistrationResponse {
-                certificate: Some(CertificateBundle { generation: 7, .. }),
-                handoff_activation: None,
+            RegistrationAdmission::Serve(RegistrationResponse::Install {
+                certificate: CertificateBundle { generation: 7, .. },
             })
         ));
         desired.installed_generation = Some(7);
         let admission = pending.admit_registration(&desired, Some(&current))?;
         assert!(matches!(
             admission,
-            RegistrationAdmission::Serve(RegistrationResponse {
-                certificate: None,
-                handoff_activation: None,
-            })
+            RegistrationAdmission::Serve(RegistrationResponse::Unchanged)
         ));
         Ok(())
     }
