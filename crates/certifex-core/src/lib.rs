@@ -108,8 +108,8 @@ pub struct CertificateBundle {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RegistrationResponse {
-    Unchanged {},
-    Deregistered {},
+    Unchanged,
+    Deregistered,
     Install {
         certificate: CertificateBundle,
     },
@@ -122,10 +122,10 @@ pub enum RegistrationResponse {
 impl RegistrationResponse {
     /// Returns an installation instruction when the node lacks the current
     /// generation, otherwise an explicit unchanged response.
-    #[must_use]
+    #[must_use = "the returned action must be sent to the node"]
     pub fn reconcile(certificate: &CertificateBundle, installed: Option<u64>) -> Self {
         if installed == Some(certificate.generation) {
-            Self::Unchanged {}
+            Self::Unchanged
         } else {
             Self::Install {
                 certificate: certificate.clone(),
@@ -709,7 +709,7 @@ mod tests {
         for invalid in [
             r#"{"certificate":null}"#,
             r#"{"action":"activate_handoff","offer_id":"offer"}"#,
-            r#"{"action":"unchanged","offer_id":"offer"}"#,
+            r#"{"action":"install","offer_id":"offer"}"#,
         ] {
             assert!(serde_json::from_str::<RegistrationResponse>(invalid).is_err());
         }
@@ -719,8 +719,8 @@ mod tests {
             certificate_chain_pem: "certificate".to_owned(),
         };
         for response in [
-            RegistrationResponse::Unchanged {},
-            RegistrationResponse::Deregistered {},
+            RegistrationResponse::Unchanged,
+            RegistrationResponse::Deregistered,
             RegistrationResponse::Install {
                 certificate: certificate.clone(),
             },

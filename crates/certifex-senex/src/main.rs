@@ -557,7 +557,7 @@ impl Controller {
                 if let Some(abandoned) = &superseded {
                     self.abandon_unpublished(abandoned).await?;
                 }
-                return Ok(RegistrationResponse::Deregistered {});
+                return Ok(RegistrationResponse::Deregistered);
             };
             Some((previous.certificate.clone(), None))
         } else if let Some(previous) = &old
@@ -583,7 +583,7 @@ impl Controller {
             .get(&node_id)
             .ok_or_else(|| ControllerError::InvalidMutation(node_id.clone()))?;
         let response = if deregistering {
-            RegistrationResponse::Deregistered {}
+            RegistrationResponse::Deregistered
         } else {
             RegistrationResponse::reconcile(&stored.certificate, installed_generation)
         };

@@ -218,7 +218,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_round_trips_registration() -> Result<(), Box<dyn std::error::Error>> {
-        let response_body = serde_json::to_vec(&RegistrationResponse::Unchanged {})?;
+        let response_body = serde_json::to_vec(&RegistrationResponse::Unchanged)?;
         let (address, server) = spawn_response("200 OK", response_body).await?;
         let registration = registration();
         let endpoint = format!("http://{address}/v2/register");
@@ -227,7 +227,7 @@ mod tests {
             RegistrarClient::new()
                 .register(&endpoint, &registration)
                 .await?,
-            RegistrationResponse::Unchanged {}
+            RegistrationResponse::Unchanged
         );
 
         let request = server

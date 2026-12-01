@@ -897,7 +897,7 @@ mod tests {
         let admission = pending.admit_registration(&desired, Some(&current))?;
         assert!(matches!(
             admission,
-            RegistrationAdmission::Serve(RegistrationResponse::Unchanged {})
+            RegistrationAdmission::Serve(RegistrationResponse::Unchanged)
         ));
         Ok(())
     }

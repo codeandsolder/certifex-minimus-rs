@@ -276,14 +276,14 @@ async fn reconcile(
     let response = client.register(&endpoint, &registration).await?;
 
     let (certificate, offer_id) = match response {
-        RegistrationResponse::Deregistered {} if registration.hostnames.is_empty() => {
+        RegistrationResponse::Deregistered if registration.hostnames.is_empty() => {
             let state_dir = args.state_dir.clone();
             tokio::task::spawn_blocking(move || clear_certificate_state(&state_dir)).await??;
             proxy.clear_tls()?;
             info!(node_id = %config.node_id, "registration relinquished all hostnames and disabled TLS ingress");
             return Ok(());
         }
-        RegistrationResponse::Unchanged {}
+        RegistrationResponse::Unchanged
             if !registration.hostnames.is_empty() && installed_generation.is_some() =>
         {
             info!(node_id = %config.node_id, ?installed_generation, "registration reconciled");
