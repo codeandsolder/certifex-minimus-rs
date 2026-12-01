@@ -19,7 +19,7 @@ use std::{
 use acme::{AcmeError, AcmeIssuer, RenewalSchedule};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, State, rejection::JsonRejection},
     http::StatusCode,
     routing::{get, post},
 };
@@ -435,8 +435,12 @@ async fn health() -> StatusCode {
 async fn register(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(registration): Json<NodeRegistration>,
+    registration: Result<Json<NodeRegistration>, JsonRejection>,
 ) -> Result<Json<RegistrationResponse>, (StatusCode, String)> {
+    let Json(registration) = registration.map_err(|error| {
+        state.controller.telemetry.registration_failed();
+        (error.status(), error.body_text())
+    })?;
     if !peer.ip().is_loopback() && peer.ip() != registration.tailscale_ip() {
         state.controller.telemetry.registration_failed();
         return Err((

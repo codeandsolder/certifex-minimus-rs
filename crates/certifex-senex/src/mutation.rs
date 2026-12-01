@@ -101,7 +101,7 @@ impl PendingMutation {
         })
     }
 
-    fn node_id(&self) -> &str {
+    const fn node_id(&self) -> &str {
         self.registration.node_id()
     }
 
