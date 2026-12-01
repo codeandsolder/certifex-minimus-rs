@@ -64,7 +64,10 @@ impl FaultIo {
 }
 
 impl CommitIo for FaultIo {
-    fn write_node(&self, node: &StoredNode) -> Ready<Result<(), ControllerError>> {
+    fn write_node(
+        &self,
+        node: &StoredNode,
+    ) -> impl std::future::Future<Output = Result<(), ControllerError>> + Send {
         self.effect(|state| {
             state.nodes.insert(
                 node.registration.node_id().to_owned(),
@@ -74,7 +77,10 @@ impl CommitIo for FaultIo {
         })
     }
 
-    fn publish_nodes(&self, plan: CommitPlan) -> Ready<Result<(), ControllerError>> {
+    fn publish_nodes(
+        &self,
+        plan: CommitPlan,
+    ) -> impl std::future::Future<Output = Result<(), ControllerError>> + Send {
         self.effect(|state| {
             for node in std::iter::once(&plan.target).chain(&plan.sources) {
                 assert_eq!(
@@ -86,21 +92,31 @@ impl CommitIo for FaultIo {
         })
     }
 
-    fn ensure_a(&self, name: &str, ip: IpAddr) -> Ready<Result<(), ControllerError>> {
+    fn ensure_a(
+        &self,
+        name: &str,
+        ip: IpAddr,
+    ) -> impl std::future::Future<Output = Result<(), ControllerError>> + Send {
         self.effect(|state| {
             state.dns.insert(name.to_owned(), ip);
             Ok(())
         })
     }
 
-    fn delete_a(&self, name: &str) -> Ready<Result<(), ControllerError>> {
+    fn delete_a(
+        &self,
+        name: &str,
+    ) -> impl std::future::Future<Output = Result<(), ControllerError>> + Send {
         self.effect(|state| {
             state.dns.remove(name);
             Ok(())
         })
     }
 
-    fn remove_journal(&self, _id: &str) -> Ready<Result<(), ControllerError>> {
+    fn remove_journal(
+        &self,
+        _id: &str,
+    ) -> impl std::future::Future<Output = Result<(), ControllerError>> + Send {
         self.effect(|state| {
             state.journal = None;
             Ok(())
