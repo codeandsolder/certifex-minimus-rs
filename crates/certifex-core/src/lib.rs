@@ -195,10 +195,7 @@ impl NodeRegistration {
             }
         }
 
-        let mut canonical = self.hostnames.clone();
-        canonical.sort_unstable();
-        canonical.dedup();
-        if canonical != self.hostnames {
+        if !self.hostnames.is_sorted_by(|left, right| left < right) {
             return Err(RegistrationError::NonCanonicalHostnames);
         }
 
@@ -605,6 +602,26 @@ mod tests {
             installed_generation: None,
         };
         assert_eq!(long_id.validate(), Err(RegistrationError::NodeIdTooLong));
+    }
+
+    #[test]
+    fn rejects_unsorted_and_duplicate_hostnames_before_csr_parse() {
+        for hostnames in [
+            ["b.example.com", "a.example.com"],
+            ["a.example.com", "a.example.com"],
+        ] {
+            let registration = NodeRegistration {
+                node_id: "node".to_owned(),
+                tailscale_ip: IpAddr::from([100, 64, 0, 1]),
+                hostnames: hostnames.map(str::to_owned).into(),
+                csr_pem: String::new(),
+                installed_generation: None,
+            };
+            assert_eq!(
+                registration.validate(),
+                Err(RegistrationError::NonCanonicalHostnames)
+            );
+        }
     }
 
     #[test]

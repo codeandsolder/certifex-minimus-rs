@@ -49,6 +49,8 @@ const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TUNNEL_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -82,9 +84,14 @@ pub enum ProxyError {
     Config(#[from] ConfigError),
 }
 
+struct ActiveTls {
+    acceptor: Arc<SslAcceptor>,
+    generation: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct ProxyState {
-    tls: Arc<RwLock<Option<Arc<SslAcceptor>>>>,
+    tls: Arc<RwLock<Option<ActiveTls>>>,
     routes: Arc<RwLock<BTreeMap<String, Route>>>,
     telemetry: Telemetry,
 }
@@ -135,7 +142,7 @@ impl ProxyState {
     /// # Errors
     /// Returns an error when certificate/key state cannot be read or does not form a valid TLS
     /// certificate/key pair.
-    pub fn reload_tls(&self, state_dir: &Path) -> Result<(), ProxyError> {
+    pub fn reload_tls(&self, state_dir: &Path, generation: Option<u64>) -> Result<(), ProxyError> {
         let certificate_pem = std::fs::read_to_string(state_dir.join("certificate.pem"))?;
         let key_pem = std::fs::read_to_string(state_dir.join("node-key.pem"))?;
         let certificates = pem::parse_many(certificate_pem.as_bytes())?
@@ -163,8 +170,10 @@ impl ProxyState {
         config.set_alpn_select_callback(|_, offered| {
             select_next_proto(b"\x08http/1.1\x02h2", offered).ok_or(AlpnError::NOACK)
         })?;
-        *self.tls.write().map_err(|_| ProxyError::PoisonedTlsLock)? =
-            Some(Arc::new(config.build()));
+        *self.tls.write().map_err(|_| ProxyError::PoisonedTlsLock)? = Some(ActiveTls {
+            acceptor: Arc::new(config.build()),
+            generation,
+        });
         Ok(())
     }
 
@@ -188,6 +197,7 @@ impl ProxyState {
                 Ok(connection) => connection,
                 Err(error) => {
                     warn!(%error, "failed to accept HTTPS connection");
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 }
             };
@@ -209,9 +219,9 @@ impl ProxyState {
                 let handshake = async {
                     let ssl = Ssl::new(tls_config.context())?;
                     let mut tls = tokio_btls::SslStream::new(ssl, stream)?;
-                    Pin::new(&mut tls)
-                        .accept()
+                    timeout(TLS_HANDSHAKE_TIMEOUT, Pin::new(&mut tls).accept())
                         .await
+                        .map_err(io::Error::other)?
                         .map_err(io::Error::other)?;
                     Ok::<_, ProxyError>(tls)
                 };
@@ -242,12 +252,17 @@ impl ProxyState {
         }
     }
 
-    /// Returns whether a usable TLS certificate/key pair is currently active.
+    /// Returns the generation of the active TLS configuration, if known.
     ///
     /// # Errors
     /// Returns an error if the TLS state lock is poisoned.
-    pub fn has_tls(&self) -> Result<bool, ProxyError> {
-        Ok(self.current_tls_config()?.is_some())
+    pub fn installed_generation(&self) -> Result<Option<u64>, ProxyError> {
+        Ok(self
+            .tls
+            .read()
+            .map_err(|_| ProxyError::PoisonedTlsLock)?
+            .as_ref()
+            .and_then(|active| active.generation))
     }
 
     /// Stops serving the currently installed certificate for future handshakes.
@@ -266,7 +281,8 @@ impl ProxyState {
             .tls
             .read()
             .map_err(|_| ProxyError::PoisonedTlsLock)?
-            .clone())
+            .as_ref()
+            .map(|active| Arc::clone(&active.acceptor)))
     }
 }
 
@@ -330,7 +346,8 @@ async fn proxy_http_request(
     port: u16,
     telemetry: Telemetry,
 ) -> Response<ProxyBody> {
-    let frontend_upgrade = is_upgrade_request(&request).then(|| hyper::upgrade::on(&mut request));
+    let frontend_upgrade =
+        has_upgrade_headers(request.headers()).then(|| hyper::upgrade::on(&mut request));
     let path = request
         .uri()
         .path_and_query()
@@ -558,28 +575,23 @@ fn normalize_host(value: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn is_upgrade_request(request: &Request<Incoming>) -> bool {
-    request.headers().contains_key(UPGRADE)
-        && request
-            .headers()
-            .get(CONNECTION)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(',')
-                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-            })
+fn has_upgrade_headers(headers: &hyper::HeaderMap) -> bool {
+    headers.contains_key(UPGRADE)
+        && connection_tokens(headers).any(|token| token.eq_ignore_ascii_case(b"upgrade"))
+}
+
+fn connection_tokens(headers: &hyper::HeaderMap) -> impl Iterator<Item = &[u8]> {
+    headers
+        .get_all(CONNECTION)
+        .iter()
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
+        .map(<[u8]>::trim_ascii)
+        .filter(|token| !token.is_empty())
 }
 
 fn sanitize_hop_by_hop(headers: &mut hyper::HeaderMap, preserve_upgrade: bool) {
-    let connection_named = headers
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .filter_map(|value| HeaderName::from_bytes(value.as_bytes()).ok())
+    let connection_named = connection_tokens(headers)
+        .filter_map(|token| HeaderName::from_bytes(token).ok())
         .collect::<Vec<_>>();
     for name in connection_named {
         if preserve_upgrade && name == UPGRADE {
@@ -645,6 +657,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_tls_reload_preserves_active_generation() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = std::env::temp_dir().join(format!(
+            "certifex-active-generation-{:016x}",
+            fastrand::u64(..)
+        ));
+        std::fs::create_dir(&directory)?;
+        let cleanup = std::mem::DropGuard::new(directory, |path| {
+            let _ = std::fs::remove_dir_all(path);
+        });
+        let key = rcgen::KeyPair::generate()?;
+        let certificate =
+            rcgen::CertificateParams::new(vec!["example.com".to_owned()])?.self_signed(&key)?;
+        std::fs::write(cleanup.join("node-key.pem"), key.serialize_pem())?;
+        std::fs::write(cleanup.join("certificate.pem"), certificate.pem())?;
+        let proxy = ProxyState::new(Telemetry::new(None, "test", &cleanup)?);
+        proxy.reload_tls(&cleanup, Some(7))?;
+        assert_eq!(proxy.installed_generation()?, Some(7));
+
+        std::fs::write(cleanup.join("certificate.pem"), b"invalid")?;
+        assert!(proxy.reload_tls(&cleanup, Some(8)).is_err());
+        assert_eq!(proxy.installed_generation()?, Some(7));
+        proxy.clear_tls()?;
+        assert_eq!(proxy.installed_generation()?, None);
+        Ok(())
+    }
+
+    #[test]
     fn normalizes_hostnames_and_numeric_ports() {
         assert_eq!(normalize_host("Victoria.Onhir.EU:443"), "victoria.onhir.eu");
         assert_eq!(normalize_host("Grafana.Onhir.EU."), "grafana.onhir.eu");
@@ -668,6 +707,29 @@ mod tests {
         assert!(!headers.contains_key(CONNECTION));
         assert!(!headers.contains_key(HeaderName::from_static("x-certifex-hop")));
         assert!(!headers.contains_key(KEEP_ALIVE));
+    }
+
+    #[test]
+    fn connection_tokens_cover_multiple_fields_and_opaque_bytes()
+    -> Result<(), hyper::http::header::InvalidHeaderValue> {
+        let mut headers = hyper::HeaderMap::new();
+        let hop = HeaderName::from_static("x-certifex-hop");
+        headers.append(
+            CONNECTION,
+            HeaderValue::from_bytes(b"\xff, x-certifex-hop")?,
+        );
+        headers.append(CONNECTION, HeaderValue::from_static("UpGrAdE"));
+        headers.insert(hop.clone(), HeaderValue::from_static("secret"));
+        headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+
+        assert!(has_upgrade_headers(&headers));
+        sanitize_hop_by_hop(&mut headers, true);
+        assert!(!headers.contains_key(hop));
+        assert_eq!(
+            headers.get(CONNECTION),
+            Some(&HeaderValue::from_static("upgrade"))
+        );
+        Ok(())
     }
 
     #[test]

@@ -170,7 +170,7 @@ async fn reconciliation_loop(
     proxy: &ProxyState,
     bound_tailscale_ip: IpAddr,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut baseline = fs::read(&args.config).unwrap_or_default();
+    let mut baseline = tokio::fs::read(&args.config).await.unwrap_or_default();
     loop {
         if let Ok(current_ip) = detect_tailscale_ip()
             && current_ip != bound_tailscale_ip
@@ -207,7 +207,14 @@ fn prepare_proxy(args: &Args, proxy: &ProxyState) -> Result<(), Box<dyn std::err
     let key_path = args.state_dir.join("node-key.pem");
     let _identity = load_or_create_identity(&key_path)?;
     if args.state_dir.join("certificate.pem").exists() {
-        match proxy.reload_tls(&args.state_dir) {
+        let generation = match read_generation(&args.state_dir.join("certificate-generation")) {
+            Ok(generation) => generation,
+            Err(error) => {
+                warn!(%error, "installed certificate generation is unusable; registration will repair it");
+                None
+            }
+        };
+        match proxy.reload_tls(&args.state_dir, generation) {
             Ok(()) => info!("loaded previously installed TLS certificate"),
             Err(error) => {
                 warn!(%error, "installed TLS state is unusable; registration will repair it");
@@ -223,21 +230,16 @@ async fn reconcile(
     proxy: &ProxyState,
     tailscale_ip: IpAddr,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let config_bytes = fs::read(&args.config)?;
+    let config_bytes = tokio::fs::read(&args.config).await?;
     let config: NodeConfig = toml::from_str(std::str::from_utf8(&config_bytes)?)?;
     let hostnames = config.hostnames()?;
     proxy.set_routes(&config)?;
     fs::create_dir_all(&args.state_dir)?;
 
     let key_path = args.state_dir.join("node-key.pem");
-    let generation_path = args.state_dir.join("certificate-generation");
     let identity = load_or_create_identity(&key_path)?;
     let csr_pem = identity.csr_pem(&hostnames)?;
-    let installed_generation = if proxy.has_tls()? {
-        read_generation(&generation_path)?
-    } else {
-        None
-    };
+    let installed_generation = proxy.installed_generation()?;
     let registration = NodeRegistration {
         node_id: config.node_id.clone(),
         tailscale_ip,
@@ -266,7 +268,7 @@ async fn reconcile(
         }
         certificate::validate_bundle(&certificate, &registration.hostnames, &identity)?;
         install_certificate(&args.state_dir, &certificate)?;
-        proxy.reload_tls(&args.state_dir)?;
+        proxy.reload_tls(&args.state_dir, Some(certificate.generation))?;
         proxy
             .telemetry()
             .certificate_installed(certificate.generation);
@@ -333,7 +335,7 @@ async fn wait_for_reconcile_trigger(
             return;
         }
         sleep(check.min(remaining)).await;
-        match fs::read(path) {
+        match tokio::fs::read(path).await {
             Ok(current) if current == baseline => {}
             _ => return,
         }
@@ -353,22 +355,28 @@ fn tailscale_ip_changed(bound: IpAddr, current: IpAddr) -> io::Error {
 }
 
 fn load_or_create_identity(path: &Path) -> Result<NodeIdentity, Box<dyn std::error::Error>> {
-    if path.exists() {
-        return Ok(NodeIdentity::from_private_key_pem(&fs::read_to_string(
-            path,
-        )?)?);
+    match fs::read_to_string(path) {
+        Ok(pem) => return Ok(NodeIdentity::from_private_key_pem(&pem)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
 
     let identity = NodeIdentity::generate()?;
-    write_private_key(path, &identity.private_key_pem())?;
-    Ok(identity)
+    match write_private_key(path, &identity.private_key_pem()) {
+        Ok(()) => Ok(identity),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(
+            NodeIdentity::from_private_key_pem(&fs::read_to_string(path)?)?,
+        ),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn read_generation(path: &Path) -> io::Result<Option<u64>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let value = fs::read_to_string(path)?;
+    let value = match fs::read_to_string(path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     value
         .trim()
         .parse::<u64>()
@@ -418,11 +426,11 @@ fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
         })?;
     let temporary = parent.join(format!(".{filename}.{:016x}.tmp", fastrand::u64(..)));
 
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
@@ -500,10 +508,10 @@ fn write_private_key(path: &Path, pem: &str) -> io::Result<()> {
         })?;
     let temporary = parent.join(format!(".{filename}.{:016x}.tmp", fastrand::u64(..)));
 
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut file = options.open(&temporary)?;
     let result = (|| {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true).mode(0o600);
-        let mut file = options.open(&temporary)?;
         file.write_all(pem.as_bytes())?;
         file.sync_all()?;
         drop(file);
