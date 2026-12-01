@@ -191,7 +191,7 @@ impl AcmeIssuer {
         replaces_certificate_chain_pem: Option<&str>,
     ) -> Result<Order, AcmeError> {
         let identifiers = registration
-            .hostnames
+            .hostnames()
             .iter()
             .cloned()
             .map(Identifier::Dns)
@@ -246,7 +246,7 @@ impl AcmeIssuer {
         }
         match order.state().status {
             OrderStatus::Ready => {
-                let csr = pem::parse(registration.csr_pem.as_bytes())?;
+                let csr = pem::parse(registration.csr_pem().as_bytes())?;
                 if csr.tag() != "CERTIFICATE REQUEST" && csr.tag() != "NEW CERTIFICATE REQUEST" {
                     return Err(AcmeError::UnexpectedCsrTag(csr.tag().to_owned()));
                 }
@@ -375,7 +375,7 @@ impl AcmeIssuer {
     }
 
     pub(super) async fn cleanup_challenges(&self, registration: &NodeRegistration) {
-        for name in &registration.hostnames {
+        for name in registration.hostnames() {
             if let Err(error) = self
                 .cloudflare
                 .delete_owned_txt(&format!("_acme-challenge.{name}"))

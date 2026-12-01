@@ -2,7 +2,7 @@
 //! deletion is durable; the committed node snapshot may already have advanced.
 use std::{collections::BTreeSet, future::Future, io, net::IpAddr, path::PathBuf};
 
-use certifex_core::{CertificateBundle, NodeRegistration, RegistrationResponse};
+use certifex_core::{CertificateBundle, Generation, NodeRegistration, RegistrationResponse};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tracing::{info, warn};
@@ -26,7 +26,7 @@ enum MutationKind {
 #[serde(tag = "phase", rename_all = "snake_case")]
 enum Phase {
     NeedCertificate {
-        generation: u64,
+        generation: Generation,
         replacement_chain: Option<String>,
         order_url: Option<String>,
     },
@@ -63,11 +63,11 @@ impl PendingMutation {
             .into_iter()
             .flat_map(|node| {
                 node.registration
-                    .hostnames
+                    .hostnames()
                     .iter()
                     .filter(|name| node.owns_hostname(name))
             })
-            .filter(|name| !registration.hostnames.contains(name))
+            .filter(|name| !registration.hostnames().contains(name))
             .cloned()
             .collect();
         let phase = if let Some((certificate, renewal)) = reused {
@@ -101,8 +101,8 @@ impl PendingMutation {
         })
     }
 
-    fn node_id(&self) -> &str {
-        &self.registration.node_id
+    const fn node_id(&self) -> &str {
+        self.registration.node_id()
     }
 
     fn affected_names(&self) -> impl Iterator<Item = &String> {
@@ -110,7 +110,7 @@ impl PendingMutation {
             MutationKind::Registration { remove_names } => remove_names.as_slice(),
             MutationKind::Renewal => &[],
         };
-        self.registration.hostnames.iter().chain(removed)
+        self.registration.hostnames().iter().chain(removed)
     }
 
     fn admit_registration(
@@ -118,27 +118,27 @@ impl PendingMutation {
         desired: &NodeRegistration,
         current: Option<&StoredNode>,
     ) -> Result<RegistrationAdmission, ControllerError> {
-        if self.node_id() != desired.node_id {
+        if self.node_id() != desired.node_id() {
             return Err(ControllerError::PendingMutation(self.node_id().to_owned()));
         }
-        if !super::same_csr_public_key(&self.registration.csr_pem, &desired.csr_pem)? {
+        if !self.registration.same_key(desired) {
             return Err(ControllerError::NodeKeyMismatch(self.node_id().to_owned()));
         }
         if matches!(self.kind, MutationKind::Renewal)
             && let Some(node) = current
-            && node.registration.hostnames == desired.hostnames
-            && node.registration.tailscale_ip == desired.tailscale_ip
+            && node.registration.hostnames() == desired.hostnames()
+            && node.registration.tailscale_ip() == desired.tailscale_ip()
         {
             return Ok(RegistrationAdmission::Serve(
-                RegistrationResponse::reconcile(&node.certificate, desired.installed_generation),
+                RegistrationResponse::reconcile(&node.certificate, desired.installed_generation()),
             ));
         }
         // A changed request from the same key can replace an intent only
         // before any publication. A prepared journal may already have changed
         // DNS or the committed node snapshot, so it must finish instead.
         if !matches!(self.phase, Phase::Prepared { .. })
-            && (self.registration.hostnames != desired.hostnames
-                || self.registration.tailscale_ip != desired.tailscale_ip)
+            && (self.registration.hostnames() != desired.hostnames()
+                || self.registration.tailscale_ip() != desired.tailscale_ip())
         {
             return Ok(RegistrationAdmission::Supersede(self.registration.clone()));
         }
@@ -146,26 +146,22 @@ impl PendingMutation {
     }
 
     fn valid(&self) -> bool {
-        if self.registration.validate().is_err() {
-            return false;
-        }
         let certificate = match &self.phase {
-            Phase::NeedCertificate { generation, .. } => {
-                return *generation > 0 && !self.registration.hostnames.is_empty();
+            Phase::NeedCertificate { .. } => {
+                return !self.registration.hostnames().is_empty();
             }
             Phase::Issued { certificate } | Phase::Prepared { certificate, .. } => certificate,
         };
-        certificate.generation > 0
-            && (certificate.hostnames == self.registration.hostnames
-                || self.registration.hostnames.is_empty()
-                    && matches!(&self.phase, Phase::Prepared { renewal: None, .. }))
+        certificate.hostnames == self.registration.hostnames()
+            || self.registration.hostnames().is_empty()
+                && matches!(&self.phase, Phase::Prepared { renewal: None, .. })
     }
 
     fn conflicts(&self, registration: &NodeRegistration) -> bool {
-        self.node_id() == registration.node_id
+        self.node_id() == registration.node_id()
             || self
                 .affected_names()
-                .any(|name| registration.hostnames.contains(name))
+                .any(|name| registration.hostnames().contains(name))
     }
 }
 
@@ -174,7 +170,9 @@ fn new_certificate_phase(
     replacement: Option<&str>,
 ) -> Result<Phase, ControllerError> {
     let generation = previous
-        .map_or(Some(1), |node| node.certificate.generation.checked_add(1))
+        .map_or(Some(Generation::MIN), |node| {
+            node.certificate.generation.checked_add(1)
+        })
         .ok_or(ControllerError::GenerationExhausted)?;
     Ok(Phase::NeedCertificate {
         generation,
@@ -259,7 +257,7 @@ async fn advance(
         mutation.phase = Phase::Issued {
             certificate: CertificateBundle {
                 generation: *generation,
-                hostnames: mutation.registration.hostnames.clone(),
+                hostnames: mutation.registration.hostnames().to_vec(),
                 certificate_chain_pem: chain,
             },
         };
@@ -283,8 +281,8 @@ async fn advance(
         ));
     };
     if let MutationKind::Registration { remove_names } = &mutation.kind {
-        for name in &mutation.registration.hostnames {
-            io.ensure_a(name, mutation.registration.tailscale_ip)
+        for name in mutation.registration.hostnames() {
+            io.ensure_a(name, mutation.registration.tailscale_ip())
                 .await?;
         }
         for name in remove_names {
@@ -365,7 +363,7 @@ impl Controller {
         &self,
         registration: &NodeRegistration,
     ) -> Result<(), ControllerError> {
-        self.remove(&registration.node_id).await?;
+        self.remove(registration.node_id()).await?;
         self.issuer.cleanup_challenges(registration).await;
         Ok(())
     }
@@ -471,7 +469,7 @@ impl MutationIo for Controller {
     }
 
     async fn publish(&self, node: StoredNode) -> Result<(), ControllerError> {
-        let node_id = node.registration.node_id.clone();
+        let node_id = node.registration.node_id().to_owned();
         let generation = node.certificate.generation;
         self.persist_node(&node).await?;
         self.telemetry.node_state(
@@ -489,7 +487,7 @@ impl MutationIo for Controller {
         {
             self.telemetry.certificate_issued();
         }
-        info!(%node_id, generation, "committed durable node mutation");
+        info!(%node_id, %generation, "committed durable node mutation");
         Ok(())
     }
 
@@ -659,26 +657,26 @@ mod tests {
         node_id: &str,
         names: &[&str],
         identity: &NodeIdentity,
-    ) -> Result<NodeRegistration, certifex_core::IdentityError> {
+    ) -> Result<NodeRegistration, Box<dyn std::error::Error + Send + Sync>> {
         let hostnames = names
             .iter()
             .map(|name| (*name).to_owned())
             .collect::<Vec<_>>();
         let csr_pem = identity.csr_pem(&hostnames)?;
-        Ok(NodeRegistration {
-            node_id: node_id.to_owned(),
-            tailscale_ip: IpAddr::from([100, 64, 0, 1]),
+        Ok(NodeRegistration::new(
+            node_id.to_owned(),
+            IpAddr::from([100, 64, 0, 1]),
             hostnames,
             csr_pem,
-            installed_generation: Some(7),
-        })
+            Some(Generation::MIN.saturating_add(6)),
+        )?)
     }
 
     fn previous(registration: NodeRegistration) -> StoredNode {
         StoredNode {
             certificate: CertificateBundle {
-                generation: 7,
-                hostnames: registration.hostnames.clone(),
+                generation: Generation::MIN.saturating_add(6),
+                hostnames: registration.hostnames().to_vec(),
                 certificate_chain_pem: "old certificate".to_owned(),
             },
             registration,
@@ -711,10 +709,10 @@ mod tests {
                 state: Mutex::new(ExternalState {
                     dns: old
                         .registration
-                        .hostnames
+                        .hostnames()
                         .iter()
                         .filter(|name| old.owns_hostname(name))
-                        .map(|name| (name.clone(), old.registration.tailscale_ip))
+                        .map(|name| (name.clone(), old.registration.tailscale_ip()))
                         .collect(),
                     orders: BTreeMap::new(),
                 }),
@@ -741,13 +739,13 @@ mod tests {
             }
             assert!(io.read_pending().await?.is_none());
             let committed: StoredNode = serde_json::from_slice(&fs::read(io.node()).await?)?;
-            assert_eq!(committed.certificate.generation, expected_generation);
+            assert_eq!(committed.certificate.generation.get(), expected_generation);
             assert_eq!(
-                committed.registration.hostnames,
-                mutation.registration.hostnames
+                committed.registration.hostnames(),
+                mutation.registration.hostnames()
             );
             assert!(committed.released_hostnames.is_empty());
-            if committed.registration.hostnames.is_empty() {
+            if committed.registration.hostnames().is_empty() {
                 assert!(committed.renewal.is_none());
             }
             let state = io.external()?;
@@ -776,9 +774,9 @@ mod tests {
         let old = previous(registration("node", &["old.example.com"], &identity)?);
         let desired = registration("node", &["a.example.com", "b.example.com"], &identity)?;
         let expected = desired
-            .hostnames
+            .hostnames()
             .iter()
-            .map(|name| (name.clone(), desired.tailscale_ip))
+            .map(|name| (name.clone(), desired.tailscale_ip()))
             .collect();
         let mutation = PendingMutation::registration(desired, Some(&old), None)?;
         exercise_prefixes(&old, &mutation, &expected, 8, 11, true).await
@@ -816,15 +814,17 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let identity = NodeIdentity::generate()?;
         let old = previous(registration("node", &["old.example.com"], &identity)?);
-        let expected =
-            BTreeMap::from([("old.example.com".to_owned(), old.registration.tailscale_ip)]);
+        let expected = BTreeMap::from([(
+            "old.example.com".to_owned(),
+            old.registration.tailscale_ip(),
+        )]);
         let mutation = PendingMutation::renewal(&old)?;
         exercise_prefixes(&old, &mutation, &expected, 8, 8, true).await
     }
 
     #[test]
     fn pending_reserves_new_and_removed_names_but_not_unrelated_nodes()
-    -> Result<(), Box<dyn std::error::Error>> {
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let identity = NodeIdentity::generate()?;
         let old = previous(registration("node", &["old.example.com"], &identity)?);
         let desired = registration("node", &["new.example.com"], &identity)?;
@@ -846,7 +846,8 @@ mod tests {
     }
 
     #[test]
-    fn only_same_key_can_supersede_unpublished_intent() -> Result<(), Box<dyn std::error::Error>> {
+    fn only_same_key_can_supersede_unpublished_intent()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let identity = NodeIdentity::generate()?;
         let initial = registration("node", &["first.example.com"], &identity)?;
         let changed = registration("node", &["second.example.com"], &identity)?;
@@ -880,20 +881,20 @@ mod tests {
 
     #[test]
     fn pending_renewal_serves_committed_generation_without_mutation()
-    -> Result<(), Box<dyn std::error::Error>> {
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let identity = NodeIdentity::generate()?;
         let current = previous(registration("node", &["name.example.com"], &identity)?);
         let pending = PendingMutation::renewal(&current)?;
         let mut desired = current.registration.clone();
-        desired.installed_generation = None;
+        desired.set_installed_generation(None);
         let admission = pending.admit_registration(&desired, Some(&current))?;
         assert!(matches!(
             admission,
             RegistrationAdmission::Serve(RegistrationResponse::Install {
-                certificate: CertificateBundle { generation: 7, .. },
-            })
+                certificate: CertificateBundle { generation, .. },
+            }) if generation.get() == 7
         ));
-        desired.installed_generation = Some(7);
+        desired.set_installed_generation(Some(Generation::MIN.saturating_add(6)));
         let admission = pending.admit_registration(&desired, Some(&current))?;
         assert!(matches!(
             admission,

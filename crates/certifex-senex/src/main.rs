@@ -19,13 +19,13 @@ use std::{
 use acme::{AcmeError, AcmeIssuer, RenewalSchedule};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, State, rejection::JsonRejection},
     http::StatusCode,
     routing::{get, post},
 };
 use certifex_core::{
-    CertificateBundle, IdentityError, NodeRegistration, REGISTRAR_PORT, RegistrationResponse,
-    canonical_domain, csr_public_key_spki_der, registrar_hostname,
+    CertificateBundle, Generation, NodeRegistration, REGISTRAR_PORT, RegistrationResponse,
+    canonical_domain, is_tailscale_ipv4, registrar_hostname,
 };
 use clap::Parser;
 use cloudflare::{Cloudflare, CloudflareError};
@@ -123,7 +123,7 @@ struct StoredNode {
 impl StoredNode {
     fn owns_hostname(&self, name: &str) -> bool {
         self.registration
-            .hostnames
+            .hostnames()
             .iter()
             .any(|candidate| candidate == name)
             && !self.released_hostnames.contains(name)
@@ -138,8 +138,6 @@ enum ControllerError {
     ReservedHostname(String),
     #[error("hostname `{name}` is already owned by node `{node_id}`")]
     NameCollision { name: String, node_id: String },
-    #[error("claimed address is not a Tailscale IPv4 address: {0}")]
-    InvalidTailscaleIp(IpAddr),
     #[error("node_id `{0}` is already bound to a different node key")]
     NodeKeyMismatch(String),
     #[error("no hostname collision exists; handoff is not needed")]
@@ -176,19 +174,19 @@ enum ControllerError {
     )]
     HandoffActivationGenerationMismatch {
         offer_id: String,
-        expected: u64,
-        actual: u64,
+        expected: Generation,
+        actual: Generation,
     },
     #[error("node `{0}` has an approved hostname handoff awaiting activation")]
     HandoffTargetBusy(String),
     #[error("node `{0}` has a durable mutation awaiting completion")]
     PendingMutation(String),
+    #[error("invalid persisted handoff `{0}`")]
+    InvalidHandoff(String),
     #[error("invalid persisted mutation for node `{0}`")]
     InvalidMutation(String),
     #[error("certificate generation counter is exhausted")]
     GenerationExhausted,
-    #[error("stored node identity is invalid: {0}")]
-    Identity(#[from] IdentityError),
     #[error("Cloudflare error: {0}")]
     Cloudflare(#[from] CloudflareError),
     #[error("ACME error: {0}")]
@@ -208,7 +206,6 @@ impl ControllerError {
             Self::OutsideDomain(_)
             | Self::ReservedHostname(_)
             | Self::NameCollision { .. }
-            | Self::InvalidTailscaleIp(_)
             | Self::NodeKeyMismatch(_)
             | Self::HandoffNotNeeded
             | Self::HandoffApprovalNotSource(_)
@@ -226,7 +223,7 @@ impl ControllerError {
             Self::PendingMutation(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::GenerationExhausted
             | Self::InvalidMutation(_)
-            | Self::Identity(_)
+            | Self::InvalidHandoff(_)
             | Self::Io(_)
             | Self::Json(_)
             | Self::MutationTask(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -305,18 +302,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/v2/register",
             post(register).layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
         )
-        .route(
-            "/v1/handoff/offer",
-            post(handoff::offer).layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
-        )
-        .route(
-            "/v1/handoff/approve",
-            post(handoff::approve).layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
-        )
-        .route(
-            "/v1/handoff/activate",
-            post(handoff::activate).layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
-        )
+        .merge(handoff::routes())
         .with_state(AppState {
             controller: controller.clone(),
         });
@@ -438,28 +424,27 @@ async fn health() -> StatusCode {
 async fn register(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(registration): Json<NodeRegistration>,
+    registration: Result<Json<NodeRegistration>, JsonRejection>,
 ) -> Result<Json<RegistrationResponse>, (StatusCode, String)> {
-    if let Err(error) = registration.validate() {
+    let Json(registration) = registration.map_err(|error| {
         state.controller.telemetry.registration_failed();
-        warn!(node_id = %registration.node_id, %error, "rejected registration");
-        return Err((StatusCode::BAD_REQUEST, error.to_string()));
-    }
-    if !peer.ip().is_loopback() && peer.ip() != registration.tailscale_ip {
+        (error.status(), error.body_text())
+    })?;
+    if !peer.ip().is_loopback() && peer.ip() != registration.tailscale_ip() {
         state.controller.telemetry.registration_failed();
         return Err((
             StatusCode::FORBIDDEN,
             format!(
                 "registration source {} does not match claimed Tailscale address {}",
                 peer.ip(),
-                registration.tailscale_ip
+                registration.tailscale_ip()
             ),
         ));
     }
 
     let controller = Arc::clone(&state.controller);
     complete_mutation(&state.controller.reconcile, async move {
-        let node_id = registration.node_id.clone();
+        let node_id = registration.node_id().to_owned();
         let result = controller.reconcile(registration).await;
         match &result {
             Ok(_) => {
@@ -504,7 +489,7 @@ impl Controller {
                 continue;
             }
             let stored = serde_json::from_slice::<StoredNode>(&fs::read(entry.path()).await?)?;
-            nodes.insert(stored.registration.node_id.clone(), stored);
+            nodes.insert(stored.registration.node_id().to_owned(), stored);
         }
         let handoffs = handoff::load_handoffs(&handoffs_dir).await?;
         Ok(Self {
@@ -528,7 +513,7 @@ impl Controller {
     ) -> Result<RegistrationResponse, ControllerError> {
         self.recover_before_mutation().await?;
         self.validate_registration_scope(&registration).await?;
-        let old = self.nodes.read().await.get(&registration.node_id).cloned();
+        let old = self.nodes.read().await.get(registration.node_id()).cloned();
         let superseded = match self
             .admit_pending_registration(&registration, old.as_ref())
             .await?
@@ -544,15 +529,15 @@ impl Controller {
         {
             return Ok(response);
         }
-        if self.has_ready_handoff_target(&registration.node_id).await {
+        if self.has_ready_handoff_target(registration.node_id()).await {
             return Err(ControllerError::HandoffTargetBusy(
-                registration.node_id.clone(),
+                registration.node_id().to_owned(),
             ));
         }
         self.reject_hostname_conflicts(&registration).await?;
         self.guard_source_relinquish(&registration, old.as_ref())
             .await?;
-        let reused = if registration.hostnames.is_empty() {
+        let reused = if registration.hostnames().is_empty() {
             let Some(previous) = &old else {
                 if let Some(abandoned) = &superseded {
                     self.abandon_unpublished(abandoned).await?;
@@ -561,16 +546,16 @@ impl Controller {
             };
             Some((previous.certificate.clone(), None))
         } else if let Some(previous) = &old
-            && previous.certificate.hostnames == registration.hostnames
-            && same_csr_public_key(&previous.registration.csr_pem, &registration.csr_pem)?
+            && previous.certificate.hostnames == registration.hostnames()
+            && previous.registration.same_key(&registration)
         {
             Some((previous.certificate.clone(), previous.renewal.clone()))
         } else {
             None
         };
-        let node_id = registration.node_id.clone();
-        let installed_generation = registration.installed_generation;
-        let deregistering = registration.hostnames.is_empty();
+        let node_id = registration.node_id().to_owned();
+        let installed_generation = registration.installed_generation();
+        let deregistering = registration.hostnames().is_empty();
         let mutation = PendingMutation::registration(registration, old.as_ref(), reused)?;
         if let Some(abandoned) = &superseded {
             self.issuer.cleanup_challenges(abandoned).await;
@@ -596,15 +581,11 @@ impl Controller {
         registration: &NodeRegistration,
         previous: Option<&StoredNode>,
     ) -> Result<(CertificateBundle, Option<RenewalSchedule>), ControllerError> {
-        let same_key = previous
-            .map(|previous| {
-                same_csr_public_key(&previous.registration.csr_pem, &registration.csr_pem)
-            })
-            .transpose()?
-            .unwrap_or(false);
+        let same_key =
+            previous.is_some_and(|previous| previous.registration.same_key(registration));
         match previous {
             Some(previous)
-                if previous.certificate.hostnames == registration.hostnames && same_key =>
+                if previous.certificate.hostnames == registration.hostnames() && same_key =>
             {
                 let mut renewal = previous.renewal.clone();
                 let now = unix_now();
@@ -640,7 +621,7 @@ impl Controller {
                 )
                 .await
             }
-            None => self.issue_bundle(registration, 1, None).await,
+            None => self.issue_bundle(registration, Generation::MIN, None).await,
         }
     }
 
@@ -663,7 +644,7 @@ impl Controller {
         let Some(mut stored) = self.nodes.read().await.get(node_id).cloned() else {
             return Ok(());
         };
-        if stored.registration.hostnames.is_empty() || !stored.released_hostnames.is_empty() {
+        if stored.registration.hostnames().is_empty() || !stored.released_hostnames.is_empty() {
             return Ok(());
         }
         if self
@@ -719,12 +700,7 @@ impl Controller {
         &self,
         registration: &NodeRegistration,
     ) -> Result<(), ControllerError> {
-        if !is_tailscale_ipv4(registration.tailscale_ip) {
-            return Err(ControllerError::InvalidTailscaleIp(
-                registration.tailscale_ip,
-            ));
-        }
-        for name in &registration.hostnames {
+        for name in registration.hostnames() {
             if !is_domain_descendant(name, &self.domain) {
                 return Err(ControllerError::OutsideDomain(name.clone()));
             }
@@ -734,11 +710,11 @@ impl Controller {
         }
 
         let nodes = self.nodes.read().await;
-        if let Some(previous) = nodes.get(&registration.node_id)
-            && !registration_identity_allowed(&previous.registration, registration)?
+        if let Some(previous) = nodes.get(registration.node_id())
+            && !registration_identity_allowed(&previous.registration, registration)
         {
             return Err(ControllerError::NodeKeyMismatch(
-                registration.node_id.clone(),
+                registration.node_id().to_owned(),
             ));
         }
         drop(nodes);
@@ -748,13 +724,13 @@ impl Controller {
     async fn issue_bundle(
         &self,
         registration: &NodeRegistration,
-        generation: u64,
+        generation: Generation,
         replaces_certificate_chain_pem: Option<&str>,
     ) -> Result<(CertificateBundle, Option<RenewalSchedule>), ControllerError> {
         info!(
-            node_id = %registration.node_id,
-            names = registration.hostnames.len(),
-            generation,
+            node_id = %registration.node_id(),
+            names = registration.hostnames().len(),
+            %generation,
             "issuing certificate"
         );
         let certificate_chain_pem = self
@@ -770,7 +746,7 @@ impl Controller {
         Ok((
             CertificateBundle {
                 generation,
-                hostnames: registration.hostnames.clone(),
+                hostnames: registration.hostnames().to_vec(),
                 certificate_chain_pem,
             },
             renewal,
@@ -778,7 +754,7 @@ impl Controller {
     }
 
     async fn persist_node(&self, node: &StoredNode) -> Result<(), ControllerError> {
-        let filename = format!("{}.json", encoded_node_id(&node.registration.node_id));
+        let filename = format!("{}.json", encoded_node_id(node.registration.node_id()));
         let path = self.nodes_dir.join(filename);
         durable_replace(&path, &serde_json::to_vec_pretty(node)?).await?;
         Ok(())
@@ -821,18 +797,11 @@ async fn durable_replace(path: &std::path::Path, contents: &[u8]) -> io::Result<
     fs::File::open(parent).await?.sync_all().await
 }
 
-fn same_csr_public_key(left: &str, right: &str) -> Result<bool, IdentityError> {
-    Ok(csr_public_key_spki_der(left)? == csr_public_key_spki_der(right)?)
-}
-
 fn registration_identity_allowed(
     previous: &NodeRegistration,
     registration: &NodeRegistration,
-) -> Result<bool, IdentityError> {
-    if previous.hostnames.is_empty() {
-        return Ok(true);
-    }
-    same_csr_public_key(&previous.csr_pem, &registration.csr_pem)
+) -> bool {
+    previous.hostnames().is_empty() || previous.same_key(registration)
 }
 
 fn replacement_chain<'a>(
@@ -841,9 +810,9 @@ fn replacement_chain<'a>(
 ) -> Option<&'a str> {
     previous
         .registration
-        .hostnames
+        .hostnames()
         .iter()
-        .any(|name| registration.hostnames.contains(name))
+        .any(|name| registration.hostnames().contains(name))
         .then_some(previous.certificate.certificate_chain_pem.as_str())
 }
 
@@ -865,14 +834,6 @@ fn encoded_node_id(node_id: &str) -> String {
 fn is_domain_descendant(name: &str, domain: &str) -> bool {
     name.strip_suffix(domain)
         .is_some_and(|prefix| !prefix.is_empty() && prefix.ends_with('.'))
-}
-
-fn is_tailscale_ipv4(ip: IpAddr) -> bool {
-    let IpAddr::V4(ip) = ip else {
-        return false;
-    };
-    let octets = ip.octets();
-    octets[0] == 100 && (64..=127).contains(&octets[1])
 }
 
 fn registrar_publish_ip(listen: SocketAddr) -> io::Result<Option<IpAddr>> {
@@ -947,23 +908,23 @@ mod tests {
     {
         let identity = NodeIdentity::generate()?;
         let replacement_identity = NodeIdentity::generate()?;
-        let registration = |csr_pem| NodeRegistration {
-            node_id: "node".to_owned(),
-            tailscale_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
-            hostnames: vec!["one.example.com".to_owned()],
-            csr_pem,
-            installed_generation: None,
+        let registration = |key: &NodeIdentity, names: Vec<String>| {
+            let csr = key.csr_pem(&names)?;
+            Ok::<_, Box<dyn std::error::Error>>(NodeRegistration::new(
+                "node".to_owned(),
+                IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+                names,
+                csr,
+                None,
+            )?)
         };
-        let previous = registration(identity.csr_pem(&["one.example.com".to_owned()])?);
-        let same_key = registration(identity.csr_pem(&["two.example.com".to_owned()])?);
-        let new_key = registration(replacement_identity.csr_pem(&["one.example.com".to_owned()])?);
-
-        assert!(registration_identity_allowed(&previous, &same_key)?);
-        assert!(!registration_identity_allowed(&previous, &new_key)?);
-
-        let mut relinquished = previous;
-        relinquished.hostnames.clear();
-        assert!(registration_identity_allowed(&relinquished, &new_key)?);
+        let previous = registration(&identity, vec!["one.example.com".to_owned()])?;
+        let same_key = registration(&identity, vec!["two.example.com".to_owned()])?;
+        let new_key = registration(&replacement_identity, vec!["one.example.com".to_owned()])?;
+        assert!(registration_identity_allowed(&previous, &same_key));
+        assert!(!registration_identity_allowed(&previous, &new_key));
+        let relinquished = registration(&identity, Vec::new())?;
+        assert!(registration_identity_allowed(&relinquished, &new_key));
         Ok(())
     }
 
@@ -973,15 +934,15 @@ mod tests {
         let identity = NodeIdentity::generate()?;
         let names = vec!["one.example.com".to_owned(), "two.example.com".to_owned()];
         let mut stored = StoredNode {
-            registration: NodeRegistration {
-                node_id: "old".to_owned(),
-                tailscale_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
-                hostnames: names.clone(),
-                csr_pem: identity.csr_pem(&names)?,
-                installed_generation: Some(7),
-            },
+            registration: NodeRegistration::new(
+                "old".to_owned(),
+                IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+                names.clone(),
+                identity.csr_pem(&names)?,
+                Some(Generation::MIN.saturating_add(6)),
+            )?,
             certificate: CertificateBundle {
-                generation: 7,
+                generation: Generation::MIN.saturating_add(6),
                 hostnames: names,
                 certificate_chain_pem: "certificate".to_owned(),
             },
@@ -997,7 +958,7 @@ mod tests {
         assert!(
             stored
                 .registration
-                .hostnames
+                .hostnames()
                 .contains(&"one.example.com".to_owned())
         );
         Ok(())
@@ -1009,12 +970,17 @@ mod tests {
         let identity = NodeIdentity::generate()?;
         let other_identity = NodeIdentity::generate()?;
         let names = vec!["one.example.com".to_owned()];
-        let first = identity.csr_pem(&names)?;
-        let second = identity.csr_pem(&names)?;
-        let other = other_identity.csr_pem(&names)?;
-
-        assert!(same_csr_public_key(&first, &second)?);
-        assert!(!same_csr_public_key(&first, &other)?);
+        let make = |key: &NodeIdentity| {
+            Ok::<_, Box<dyn std::error::Error>>(NodeRegistration::new(
+                "node".to_owned(),
+                IpAddr::from([100, 64, 0, 1]),
+                names.clone(),
+                key.csr_pem(&names)?,
+                None,
+            )?)
+        };
+        assert!(make(&identity)?.same_key(&make(&identity)?));
+        assert!(!make(&identity)?.same_key(&make(&other_identity)?));
         Ok(())
     }
 

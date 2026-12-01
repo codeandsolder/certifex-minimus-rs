@@ -122,6 +122,7 @@ fn exact_dns_names<'a>(names: &[GeneralName<'a>]) -> Result<Vec<&'a str>, Certif
 
 #[cfg(test)]
 mod tests {
+    use certifex_core::Generation;
     use rcgen::{CertificateParams, KeyPair};
 
     use super::*;
@@ -134,7 +135,7 @@ mod tests {
         let certificate = CertificateParams::new(names.to_vec())?.self_signed(&key)?;
         Ok((
             CertificateBundle {
-                generation: 1,
+                generation: Generation::MIN,
                 hostnames: names.to_vec(),
                 certificate_chain_pem: certificate.pem(),
             },

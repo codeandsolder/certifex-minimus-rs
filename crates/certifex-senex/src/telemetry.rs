@@ -1,3 +1,4 @@
+use certifex_core::Generation;
 use lurkmoar::{Client, ClientBuilder, Counter};
 use std::path::Path;
 use tracing::warn;
@@ -65,7 +66,7 @@ impl Telemetry {
     pub fn node_state(
         &self,
         node_id: &str,
-        generation: u64,
+        generation: Generation,
         renew_after: Option<i64>,
         ari_check_after: Option<i64>,
     ) {
@@ -74,7 +75,10 @@ impl Telemetry {
         };
         let labels = [("node_id", node_id)];
         for (name, value) in [
-            ("certifex_certificate_generation", metric_u64(generation)),
+            (
+                "certifex_certificate_generation",
+                metric_u64(generation.get()),
+            ),
             (
                 "certifex_certificate_renew_after_timestamp_seconds",
                 metric_i64(renew_after.unwrap_or_default()),

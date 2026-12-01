@@ -114,6 +114,14 @@ A service hostname can move between Certifex nodes without first deleting its DN
 
 The offer is bound to the destination node ID, Tailscale address, requested hostname set, and CSR public key. Final approval rechecks the complete ownership set; once ready, the handoff reserves the destination's entire requested hostname set, including names that were free when the offer was created. Ready offers survive registrar restarts so a competing node cannot race the transfer. Inactive pre-activation offers expire after seven days without progress. Once the destination explicitly activates the prepared certificate, the registrar durably marks the handoff as committing before changing ownership or DNS; that recovery record does not expire until the idempotent commit finishes. A source that has approved a handoff is prevented from relinquishing the transferred name through ordinary config reconciliation until the destination activates it.
 
+Handoff journals use explicit awaiting-approvals, approved, prepared and
+committing phases. Before upgrading a registrar from the earlier boolean/optional
+handoff format, finish or explicitly abandon inactive offers with the old version
+and verify that its handoffs directory contains no pending JSON records. Never
+discard a committing journal. The new registrar rejects the old journal shape
+rather than inferring a phase from ambiguous fields. Certificate generations
+are positive integers on the wire and in all persisted records.
+
 ### Path fan-out services
 
 A node can also publish one hostname that selects among multiple local TCP backends by URL path. This is useful for replica banks, test workers, sharded local services, or any other node-local set where creating one DNS name per backend would be needless.

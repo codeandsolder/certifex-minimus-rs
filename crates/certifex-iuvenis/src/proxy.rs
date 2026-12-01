@@ -17,7 +17,7 @@ use btls::{
     x509::X509,
 };
 use bytes::Bytes;
-use certifex_core::{CertificateBundle, ConfigError, FanoutConfig, NodeConfig, TcpRangeRoute};
+use certifex_core::{CertificateBundle, FanoutConfig, Generation, NodeConfig, TcpRangeRoute};
 use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::{
@@ -81,13 +81,11 @@ pub enum ProxyError {
     PoisonedTlsLock,
     #[error("proxy route table lock is poisoned")]
     PoisonedRoutesLock,
-    #[error("service configuration is invalid: {0}")]
-    Config(#[from] ConfigError),
 }
 
 pub struct ActiveTls {
     acceptor: Arc<SslAcceptor>,
-    generation: u64,
+    generation: Generation,
 }
 
 #[derive(Clone)]
@@ -115,14 +113,14 @@ impl ProxyState {
     /// Replaces the hostname routing table from the current node configuration.
     ///
     /// # Errors
-    /// Returns an error if the node configuration is invalid.
+    /// Returns an error if the route table lock is poisoned.
     pub fn set_routes(&self, config: &NodeConfig) -> Result<(), ProxyError> {
-        let domain = config.canonical_domain()?;
+        let domain = config.canonical_domain();
         let mut routes = BTreeMap::new();
-        for (label, port) in &config.services {
-            routes.insert(format!("{label}.{domain}"), Route::Http(*port));
+        for (label, port) in config.services() {
+            routes.insert(format!("{label}.{domain}"), Route::Http(port.get()));
         }
-        for (label, fanout) in &config.fanouts {
+        for (label, fanout) in config.fanouts() {
             routes.insert(
                 format!("{label}.{domain}"),
                 Route::Fanout(Arc::new(fanout.clone())),
@@ -261,7 +259,7 @@ impl ProxyState {
     ///
     /// # Errors
     /// Returns an error if the TLS state lock is poisoned.
-    pub fn installed_generation(&self) -> Result<Option<u64>, ProxyError> {
+    pub fn installed_generation(&self) -> Result<Option<Generation>, ProxyError> {
         Ok(self
             .tls
             .read()
@@ -685,18 +683,24 @@ mod tests {
             rcgen::CertificateParams::new(vec!["example.com".to_owned()])?.self_signed(&key)?;
         let key_pem = key.serialize_pem();
         let mut bundle = CertificateBundle {
-            generation: 7,
+            generation: Generation::MIN.saturating_add(6),
             hostnames: vec!["example.com".to_owned()],
             certificate_chain_pem: certificate.pem(),
         };
         let proxy = ProxyState::new(Telemetry::new(None, "test", &cleanup)?);
         proxy.activate_tls(ProxyState::prepare_tls(&bundle, &key_pem)?)?;
-        assert_eq!(proxy.installed_generation()?, Some(7));
+        assert_eq!(
+            proxy.installed_generation()?,
+            Some(Generation::MIN.saturating_add(6))
+        );
 
-        bundle.generation = 8;
+        bundle.generation = Generation::MIN.saturating_add(7);
         bundle.certificate_chain_pem = "invalid".to_owned();
         assert!(ProxyState::prepare_tls(&bundle, &key_pem).is_err());
-        assert_eq!(proxy.installed_generation()?, Some(7));
+        assert_eq!(
+            proxy.installed_generation()?,
+            Some(Generation::MIN.saturating_add(6))
+        );
         proxy.clear_tls()?;
         assert_eq!(proxy.installed_generation()?, None);
         Ok(())

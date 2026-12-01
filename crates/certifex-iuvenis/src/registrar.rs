@@ -124,6 +124,7 @@ fn json_request<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
+    use certifex_core::Generation;
     use std::{io, net::IpAddr};
 
     use http_body_util::BodyExt;
@@ -184,19 +185,21 @@ mod tests {
         Ok((address, task))
     }
 
-    fn registration() -> NodeRegistration {
-        NodeRegistration {
-            node_id: "node".to_owned(),
-            tailscale_ip: IpAddr::from([100, 64, 0, 1]),
-            hostnames: vec!["svc.example.com".to_owned()],
-            csr_pem: "csr".to_owned(),
-            installed_generation: Some(7),
-        }
+    fn registration() -> Result<NodeRegistration, Box<dyn std::error::Error>> {
+        let identity = certifex_core::NodeIdentity::generate()?;
+        let names = vec!["svc.example.com".to_owned()];
+        Ok(NodeRegistration::new(
+            "node".to_owned(),
+            IpAddr::from([100, 64, 0, 1]),
+            names.clone(),
+            identity.csr_pem(&names)?,
+            Some(Generation::MIN.saturating_add(6)),
+        )?)
     }
 
     #[tokio::test]
     async fn request_is_plain_http_json_post() -> Result<(), Box<dyn std::error::Error>> {
-        let registration = registration();
+        let registration = registration()?;
         let request = json_request(
             "http://certifex.example.com:7443/v2/register",
             &registration,
@@ -220,7 +223,7 @@ mod tests {
     async fn client_round_trips_registration() -> Result<(), Box<dyn std::error::Error>> {
         let response_body = serde_json::to_vec(&RegistrationResponse::Unchanged)?;
         let (address, server) = spawn_response("200 OK", response_body).await?;
-        let registration = registration();
+        let registration = registration()?;
         let endpoint = format!("http://{address}/v2/register");
 
         assert_eq!(
@@ -256,13 +259,14 @@ mod tests {
         let (address, server) = spawn_response("200 OK", serde_json::to_vec(&response)?).await?;
         let approval = HandoffApproval {
             offer_id: "abc".to_owned(),
-            source: NodeRegistration {
-                node_id: "old".to_owned(),
-                tailscale_ip: IpAddr::from([100, 64, 0, 2]),
-                hostnames: vec!["svc.example.com".to_owned()],
-                csr_pem: "csr".to_owned(),
-                installed_generation: Some(7),
-            },
+            source: NodeRegistration::new(
+                "old".to_owned(),
+                IpAddr::from([100, 64, 0, 2]),
+                vec!["svc.example.com".to_owned()],
+                certifex_core::NodeIdentity::generate()?
+                    .csr_pem(&["svc.example.com".to_owned()])?,
+                Some(Generation::MIN.saturating_add(6)),
+            )?,
         };
         let endpoint = format!("http://{address}/v1/handoff/approve");
         assert_eq!(
@@ -285,9 +289,9 @@ mod tests {
         let (address, server) = spawn_response("200 OK", serde_json::to_vec(&response)?).await?;
         let activation = HandoffActivationRequest {
             offer_id: "abc".to_owned(),
-            node_id: "new".to_owned(),
-            tailscale_ip: IpAddr::from([100, 64, 0, 3]),
-            generation: 8,
+            node_id: "new".to_owned().try_into()?,
+            tailscale_ip: IpAddr::from([100, 64, 0, 3]).try_into()?,
+            generation: Generation::MIN.saturating_add(7),
         };
         let endpoint = format!("http://{address}/v1/handoff/activate");
         assert_eq!(
@@ -310,7 +314,7 @@ mod tests {
 
         assert!(
             RegistrarClient::new()
-                .register(&endpoint, &registration())
+                .register(&endpoint, &registration()?)
                 .await
                 .is_err()
         );
