@@ -11,9 +11,8 @@ use axum::{
     http::StatusCode,
 };
 use certifex_core::{
-    HandoffActivationChallenge, HandoffActivationRequest, HandoffActivationResponse,
-    HandoffApproval, HandoffApprovalResponse, HandoffOfferResponse, IdentityError,
-    NodeRegistration, RegistrationResponse,
+    HandoffActivationRequest, HandoffActivationResponse, HandoffApproval, HandoffApprovalResponse,
+    HandoffOfferResponse, IdentityError, NodeRegistration, RegistrationResponse,
 };
 use serde::{Deserialize, Serialize};
 use tokio::fs;
@@ -414,12 +413,9 @@ impl Controller {
             .prepared
             .as_ref()
             .ok_or_else(|| ControllerError::HandoffNotFound(handoff.id.clone()))?;
-        Ok(Some(RegistrationResponse {
-            certificate: Some(prepared.certificate.clone()),
-            handoff_activation: Some(HandoffActivationChallenge {
-                offer_id: handoff.id,
-                generation: prepared.certificate.generation,
-            }),
+        Ok(Some(RegistrationResponse::ActivateHandoff {
+            certificate: prepared.certificate.clone(),
+            offer_id: handoff.id,
         }))
     }
 

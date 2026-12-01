@@ -17,7 +17,7 @@ use btls::{
     x509::X509,
 };
 use bytes::Bytes;
-use certifex_core::{ConfigError, FanoutConfig, NodeConfig, TcpRangeRoute};
+use certifex_core::{CertificateBundle, ConfigError, FanoutConfig, NodeConfig, TcpRangeRoute};
 use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::{
@@ -85,9 +85,9 @@ pub enum ProxyError {
     Config(#[from] ConfigError),
 }
 
-struct ActiveTls {
+pub struct ActiveTls {
     acceptor: Arc<SslAcceptor>,
-    generation: Option<u64>,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -135,17 +135,12 @@ impl ProxyState {
         Ok(())
     }
 
-    /// Loads the installed certificate and private key into a fresh TLS server configuration.
-    ///
-    /// Existing connections keep their old TLS state; subsequent handshakes use the new
-    /// certificate immediately.
-    ///
+    /// Builds a fresh TLS configuration from a single certificate bundle and
+    /// the node key. Does not publish it or change the current acceptor.
     /// # Errors
-    /// Returns an error when certificate/key state cannot be read or does not form a valid TLS
-    /// certificate/key pair.
-    pub fn reload_tls(&self, state_dir: &Path, generation: Option<u64>) -> Result<(), ProxyError> {
-        let certificate_pem = std::fs::read_to_string(state_dir.join("certificate.pem"))?;
-        let key_pem = std::fs::read_to_string(state_dir.join("node-key.pem"))?;
+    /// Returns an error when the certificate or key is malformed or mismatched.
+    pub fn prepare_tls(bundle: &CertificateBundle, key_pem: &str) -> Result<ActiveTls, ProxyError> {
+        let certificate_pem = &bundle.certificate_chain_pem;
         let certificates = pem::parse_many(certificate_pem.as_bytes())?
             .into_iter()
             .filter(|block| block.tag() == "CERTIFICATE")
@@ -171,10 +166,18 @@ impl ProxyState {
         config.set_alpn_select_callback(|_, offered| {
             select_next_proto(b"\x08http/1.1\x02h2", offered).ok_or(AlpnError::NOACK)
         })?;
-        *self.tls.write().map_err(|_| ProxyError::PoisonedTlsLock)? = Some(ActiveTls {
+        Ok(ActiveTls {
             acceptor: Arc::new(config.build()),
-            generation,
-        });
+            generation: bundle.generation,
+        })
+    }
+
+    /// Publishes a fully constructed acceptor. Existing connections retain
+    /// their old acceptor; only subsequent handshakes use the new generation.
+    /// # Errors
+    /// Returns an error if the TLS state lock is poisoned.
+    pub fn activate_tls(&self, active: ActiveTls) -> Result<(), ProxyError> {
+        *self.tls.write().map_err(|_| ProxyError::PoisonedTlsLock)? = Some(active);
         Ok(())
     }
 
@@ -264,7 +267,7 @@ impl ProxyState {
             .read()
             .map_err(|_| ProxyError::PoisonedTlsLock)?
             .as_ref()
-            .and_then(|active| active.generation))
+            .map(|active| active.generation))
     }
 
     /// Stops serving the currently installed certificate for future handshakes.
@@ -680,14 +683,19 @@ mod tests {
         let key = rcgen::KeyPair::generate()?;
         let certificate =
             rcgen::CertificateParams::new(vec!["example.com".to_owned()])?.self_signed(&key)?;
-        std::fs::write(cleanup.join("node-key.pem"), key.serialize_pem())?;
-        std::fs::write(cleanup.join("certificate.pem"), certificate.pem())?;
+        let key_pem = key.serialize_pem();
+        let mut bundle = CertificateBundle {
+            generation: 7,
+            hostnames: vec!["example.com".to_owned()],
+            certificate_chain_pem: certificate.pem(),
+        };
         let proxy = ProxyState::new(Telemetry::new(None, "test", &cleanup)?);
-        proxy.reload_tls(&cleanup, Some(7))?;
+        proxy.activate_tls(ProxyState::prepare_tls(&bundle, &key_pem)?)?;
         assert_eq!(proxy.installed_generation()?, Some(7));
 
-        std::fs::write(cleanup.join("certificate.pem"), b"invalid")?;
-        assert!(proxy.reload_tls(&cleanup, Some(8)).is_err());
+        bundle.generation = 8;
+        bundle.certificate_chain_pem = "invalid".to_owned();
+        assert!(ProxyState::prepare_tls(&bundle, &key_pem).is_err());
         assert_eq!(proxy.installed_generation()?, Some(7));
         proxy.clear_tls()?;
         assert_eq!(proxy.installed_generation()?, None);

@@ -53,6 +53,22 @@ The DNS records are public, ordinary unproxied `A` records, but the destination 
 
 If persisted certificate state is corrupt or no longer matches the private key, the node stays alive with TLS disabled, reports no usable installed generation, and lets the registrar repair it instead of getting stuck in a restart loop.
 
+The node persists its certificate chain, SAN set and generation together in
+`certificate.json`. TLS preparation and validation happen before this file is
+atomically replaced; the in-memory acceptor is published only afterwards.
+A restart never pairs a certificate with a separately updated generation.
+
+**Upgrade from the split certificate files / v1 registration protocol:** the
+registrar and nodes must be upgraded together. The new registration endpoint
+is `/v2/register` and old clients receive an error instead of silently ignoring
+the new response. Retain the node private key (`node-key.pem`) and the registrar
+state. On first startup the new node requests the already issued certificate
+from Senex without claiming an installed generation; it does not trust or
+import the legacy `certificate.pem` / `certificate-generation` pair. Ensure the
+registrar is reachable during this initial reconciliation, then remove the
+unused legacy files after HTTPS verification. Subsequent restarts use the
+atomic bundle offline. Do not copy a legacy generation onto new material.
+
 ### `certifex-senex` — registrar/control plane
 
 - owns the Cloudflare DNS credential and the ACME account, not node private keys;

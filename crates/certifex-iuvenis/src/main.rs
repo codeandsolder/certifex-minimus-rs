@@ -12,7 +12,7 @@ use std::{
 
 use certifex_core::{
     CertificateBundle, HandoffActivationRequest, HandoffApproval, NodeConfig, NodeIdentity,
-    NodeRegistration,
+    NodeRegistration, RegistrationResponse,
 };
 use clap::Parser;
 use proxy::ProxyState;
@@ -126,7 +126,7 @@ async fn run_handoff_command(
             tailscale_ip,
             csr_pem: identity.csr_pem(&hostnames)?,
             hostnames,
-            installed_generation: read_generation(&args.state_dir.join("certificate-generation"))?,
+            installed_generation: None,
         };
         let response = client
             .offer_handoff(&format!("{registrar}/v1/handoff/offer"), &registration)
@@ -149,9 +149,7 @@ async fn run_handoff_command(
                 tailscale_ip,
                 csr_pem: identity.csr_pem(&hostnames)?,
                 hostnames,
-                installed_generation: read_generation(
-                    &args.state_dir.join("certificate-generation"),
-                )?,
+                installed_generation: None,
             },
         };
         let response = client
@@ -219,19 +217,28 @@ fn prepare_proxy(
     proxy.set_routes(&config)?;
     fs::create_dir_all(&args.state_dir)?;
     let key_path = args.state_dir.join("node-key.pem");
-    let _identity = load_or_create_identity(&key_path)?;
-    if args.state_dir.join("certificate.pem").exists() {
-        let generation = match read_generation(&args.state_dir.join("certificate-generation")) {
-            Ok(generation) => generation,
-            Err(error) => {
-                warn!(%error, "installed certificate generation is unusable; registration will repair it");
-                None
+    let identity = load_or_create_identity(&key_path)?;
+    if !config.hostnames()?.is_empty() {
+        let restored = (|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            let Some(bundle) = read_certificate(&args.state_dir)? else {
+                return Ok(None);
+            };
+            // Validate the persisted bundle itself. A config edit may be
+            // pending; still serve the previously issued names during repair.
+            certificate::validate_bundle(&bundle, &bundle.hostnames, &identity)?;
+            Ok(Some(ProxyState::prepare_tls(
+                &bundle,
+                &identity.private_key_pem(),
+            )?))
+        })();
+        match restored {
+            Ok(Some(active)) => {
+                proxy.activate_tls(active)?;
+                info!("loaded previously installed TLS certificate");
             }
-        };
-        match proxy.reload_tls(&args.state_dir, generation) {
-            Ok(()) => info!("loaded previously installed TLS certificate"),
+            Ok(None) => {}
             Err(error) => {
-                warn!(%error, "installed TLS state is unusable; registration will repair it");
+                warn!(%error, "installed TLS state is unusable; registration will repair it")
             }
         }
     }
@@ -265,84 +272,71 @@ async fn reconcile(
         installed_generation,
     };
 
-    let endpoint = format!("{}/v1/register", config.registrar_url()?);
+    let endpoint = format!("{}/v2/register", config.registrar_url()?);
     let response = client.register(&endpoint, &registration).await?;
 
-    if registration.hostnames.is_empty() {
-        proxy.clear_tls()?;
-        let state_dir = args.state_dir.clone();
-        tokio::task::spawn_blocking(move || clear_certificate_state(&state_dir)).await??;
-        info!(
-            node_id = %config.node_id,
-            "registration relinquished all hostnames and disabled TLS ingress"
-        );
-    } else if let Some(certificate) = response.certificate {
-        if installed_generation.is_some_and(|generation| certificate.generation < generation) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "registrar attempted certificate generation rollback",
-            )
-            .into());
+    let (certificate, offer_id) = match response {
+        RegistrationResponse::Deregistered {} if registration.hostnames.is_empty() => {
+            let state_dir = args.state_dir.clone();
+            tokio::task::spawn_blocking(move || clear_certificate_state(&state_dir)).await??;
+            proxy.clear_tls()?;
+            info!(node_id = %config.node_id, "registration relinquished all hostnames and disabled TLS ingress");
+            return Ok(());
         }
-        let generation = certificate.generation;
-        if response
-            .handoff_activation
-            .as_ref()
-            .is_some_and(|activation| activation.generation != generation)
+        RegistrationResponse::Unchanged {}
+            if !registration.hostnames.is_empty() && installed_generation.is_some() =>
         {
+            info!(node_id = %config.node_id, ?installed_generation, "registration reconciled");
+            return Ok(());
+        }
+        RegistrationResponse::Install { certificate } if !registration.hostnames.is_empty() => {
+            (certificate, None)
+        }
+        RegistrationResponse::ActivateHandoff {
+            certificate,
+            offer_id,
+        } if !registration.hostnames.is_empty() => (certificate, Some(offer_id)),
+        _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "handoff activation generation differs from received certificate",
+                "registrar action is incompatible with local registration state",
             )
             .into());
         }
-        let state_dir = args.state_dir.clone();
-        let tls_proxy = proxy.clone();
-        tokio::task::spawn_blocking(move || {
-            certificate::validate_bundle(&certificate, &registration.hostnames, &identity)?;
-            install_certificate(&state_dir, &certificate)?;
-            tls_proxy.reload_tls(&state_dir, Some(generation))?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
-        .await??;
-        proxy.telemetry().certificate_installed(generation);
-        info!(
-            node_id = %config.node_id,
-            generation = generation,
-            "validated, installed, and activated certificate generation"
-        );
-        if let Some(activation) = response.handoff_activation {
-            client
-                .activate_handoff(
-                    &format!("{}/v1/handoff/activate", config.registrar_url()?),
-                    &HandoffActivationRequest {
-                        offer_id: activation.offer_id,
-                        node_id: config.node_id.clone(),
-                        tailscale_ip,
-                        generation,
-                    },
-                )
-                .await?;
-            info!(
-                node_id = %config.node_id,
-                generation = generation,
-                "hostname handoff committed after destination certificate activation"
-            );
-        }
-    } else if response.handoff_activation.is_some() {
+    };
+    if installed_generation.is_some_and(|generation| certificate.generation < generation) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "registrar requested hostname handoff activation without a certificate",
+            "registrar attempted certificate generation rollback",
         )
         .into());
-    } else {
-        info!(
-            node_id = %config.node_id,
-            tailscale_ip = %registration.tailscale_ip,
-            names = registration.hostnames.len(),
-            installed_generation = ?installed_generation,
-            "registration reconciled"
-        );
+    }
+    let generation = certificate.generation;
+    let state_dir = args.state_dir.clone();
+    let tls_proxy = proxy.clone();
+    tokio::task::spawn_blocking(move || {
+        certificate::validate_bundle(&certificate, &registration.hostnames, &identity)?;
+        let active = ProxyState::prepare_tls(&certificate, &identity.private_key_pem())?;
+        install_certificate(&state_dir, &certificate)?;
+        tls_proxy.activate_tls(active)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await??;
+    proxy.telemetry().certificate_installed(generation);
+    info!(node_id = %config.node_id, generation, "validated, installed, and activated certificate generation");
+    if let Some(offer_id) = offer_id {
+        client
+            .activate_handoff(
+                &format!("{}/v1/handoff/activate", config.registrar_url()?),
+                &HandoffActivationRequest {
+                    offer_id,
+                    node_id: config.node_id.clone(),
+                    tailscale_ip,
+                    generation,
+                },
+            )
+            .await?;
+        info!(node_id = %config.node_id, generation, "hostname handoff committed after destination certificate activation");
     }
     Ok(())
 }
@@ -404,37 +398,30 @@ fn load_or_create_identity(
     }
 }
 
-fn read_generation(path: &Path) -> io::Result<Option<u64>> {
-    let value = match fs::read_to_string(path) {
-        Ok(value) => value,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    value
-        .trim()
-        .parse::<u64>()
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+const CERTIFICATE_STATE_FILE: &str = "certificate.json";
+
+fn read_certificate(state_dir: &Path) -> io::Result<Option<CertificateBundle>> {
+    match fs::read(state_dir.join(CERTIFICATE_STATE_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(io::Error::other),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn install_certificate(state_dir: &Path, certificate: &CertificateBundle) -> io::Result<()> {
     atomic_write(
-        &state_dir.join("certificate.pem"),
-        certificate.certificate_chain_pem.as_bytes(),
-    )?;
-    atomic_write(
-        &state_dir.join("certificate-generation"),
-        certificate.generation.to_string().as_bytes(),
+        &state_dir.join(CERTIFICATE_STATE_FILE),
+        &serde_json::to_vec(certificate).map_err(io::Error::other)?,
     )
 }
 
 fn clear_certificate_state(state_dir: &Path) -> io::Result<()> {
-    for filename in ["certificate-generation", "certificate.pem"] {
-        match fs::remove_file(state_dir.join(filename)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+    match fs::remove_file(state_dir.join(CERTIFICATE_STATE_FILE)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     sync_directory(state_dir)
 }
@@ -572,7 +559,7 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("certifex-node-state-{:016x}", fastrand::u64(..)));
         fs::create_dir_all(&directory)?;
-        let path = directory.join("certificate-generation");
+        let path = directory.join("state");
 
         atomic_write(&path, b"1")?;
         atomic_write(&path, b"2")?;
@@ -583,18 +570,53 @@ mod tests {
     }
 
     #[test]
+    fn certificate_generation_and_material_are_one_durable_record() -> io::Result<()> {
+        let directory =
+            std::env::temp_dir().join(format!("certifex-bundle-{:016x}", fastrand::u64(..)));
+        fs::create_dir(&directory)?;
+        let cleanup = std::mem::DropGuard::new(directory, |path| {
+            let _ = fs::remove_dir_all(path);
+        });
+        // Legacy split state is deliberately not trusted.
+        fs::write(cleanup.join("certificate.pem"), b"old certificate")?;
+        fs::write(cleanup.join("certificate-generation"), b"3")?;
+        assert!(read_certificate(&cleanup)?.is_none());
+        let mut bundle = CertificateBundle {
+            generation: 7,
+            hostnames: vec!["example.com".to_owned()],
+            certificate_chain_pem: "certificate seven".to_owned(),
+        };
+        install_certificate(&cleanup, &bundle)?;
+        assert_eq!(read_certificate(&cleanup)?, Some(bundle.clone()));
+        bundle.generation = 8;
+        bundle.certificate_chain_pem = "certificate eight".to_owned();
+        // An interrupted write cannot change the active record.
+        fs::write(
+            cleanup.join(".certificate.json.interrupted.tmp"),
+            b"partial",
+        )?;
+        assert_eq!(
+            read_certificate(&cleanup)?.map(|record| record.generation),
+            Some(7)
+        );
+        install_certificate(&cleanup, &bundle)?;
+        assert_eq!(read_certificate(&cleanup)?, Some(bundle));
+        clear_certificate_state(&cleanup)?;
+        assert!(read_certificate(&cleanup)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn clearing_certificate_state_preserves_node_identity() -> io::Result<()> {
         let directory =
             std::env::temp_dir().join(format!("certifex-node-clear-{:016x}", fastrand::u64(..)));
         fs::create_dir_all(&directory)?;
-        fs::write(directory.join("certificate.pem"), b"certificate")?;
-        fs::write(directory.join("certificate-generation"), b"17")?;
+        fs::write(directory.join(CERTIFICATE_STATE_FILE), b"certificate")?;
         fs::write(directory.join("node-key.pem"), b"private-key")?;
 
         clear_certificate_state(&directory)?;
 
-        assert!(!directory.join("certificate.pem").exists());
-        assert!(!directory.join("certificate-generation").exists());
+        assert!(read_certificate(&directory)?.is_none());
         assert_eq!(fs::read(directory.join("node-key.pem"))?, b"private-key");
         fs::remove_dir_all(directory)
     }
