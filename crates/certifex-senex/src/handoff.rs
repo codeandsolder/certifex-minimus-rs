@@ -693,6 +693,7 @@ impl Controller {
                 }
                 source_updates.push((source_id.clone(), source));
             }
+            drop(current);
             source_updates
         };
         let target = StoredNode {
