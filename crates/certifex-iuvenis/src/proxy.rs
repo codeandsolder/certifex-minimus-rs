@@ -38,6 +38,8 @@ use thiserror::Error;
 use tokio::{
     fs,
     net::{TcpListener, TcpStream},
+    sync::mpsc,
+    task::JoinSet,
     time::timeout,
 };
 use tokio_util::io::ReaderStream;
@@ -79,6 +81,8 @@ pub enum ProxyError {
     Tls(#[from] btls::error::ErrorStack),
     #[error("proxy TLS configuration lock is poisoned")]
     PoisonedTlsLock,
+    #[error("HTTPS connection task failed: {0}")]
+    ConnectionTask(#[from] tokio::task::JoinError),
     #[error("proxy route table lock is poisoned")]
     PoisonedRoutesLock,
 }
@@ -93,6 +97,58 @@ pub struct ProxyState {
     tls: Arc<RwLock<Option<ActiveTls>>>,
     routes: Arc<RwLock<BTreeMap<String, Route>>>,
     telemetry: Telemetry,
+}
+
+// HTTP/1 can hand its transport off exactly once. The request service
+// publishes that handoff to its owning connection task rather than spawning
+// a tunnel with an independent lifetime.
+enum Tunnel {
+    Http {
+        frontend: hyper::upgrade::OnUpgrade,
+        backend: hyper::upgrade::OnUpgrade,
+        host: String,
+    },
+    Tcp {
+        frontend: hyper::upgrade::OnUpgrade,
+        backend: TcpStream,
+        host: String,
+        port: u16,
+    },
+}
+
+impl Tunnel {
+    async fn relay(self) {
+        match self {
+            Self::Http {
+                frontend,
+                backend,
+                host,
+            } => tunnel_upgrade(frontend, backend, host).await,
+            Self::Tcp {
+                frontend,
+                backend,
+                host,
+                port,
+            } => tunnel_connect(frontend, backend, host, port).await,
+        }
+    }
+}
+
+struct ConnectionContext {
+    peer: SocketAddr,
+    client: BackendClient,
+    telemetry: Telemetry,
+    tunnels: mpsc::Sender<Tunnel>,
+}
+
+impl ConnectionContext {
+    fn handoff(&self, tunnel: Tunnel) -> bool {
+        if let Err(error) = self.tunnels.try_send(tunnel) {
+            warn!(peer = %self.peer, %error, "connection cannot accept another upgrade");
+            return false;
+        }
+        true
+    }
 }
 
 impl ProxyState {
@@ -181,22 +237,39 @@ impl ProxyState {
 
     /// Serves HTTPS forever on the supplied Tailscale address and port.
     ///
+    /// Dropping the server aborts its connection tasks and their tunnels.
+    ///
     /// # Errors
-    /// Returns an error only if the listening socket cannot be created. Individual TLS or HTTP
-    /// connection failures are logged and isolated to that connection.
+    /// Returns an error if binding fails or a connection task panics.
+    /// Individual protocol failures remain isolated to the connection.
     pub async fn serve(&self, ip: IpAddr, port: u16) -> Result<(), ProxyError> {
-        let address = SocketAddr::new(ip, port);
-        let listener = TcpListener::bind(address).await?;
+        let listener = TcpListener::bind(SocketAddr::new(ip, port)).await?;
+        self.serve_listener(listener, TLS_HANDSHAKE_TIMEOUT).await
+    }
+
+    async fn serve_listener(
+        &self,
+        listener: TcpListener,
+        handshake_timeout: Duration,
+    ) -> Result<(), ProxyError> {
         let mut connector = HttpConnector::new();
         connector.enforce_http(true);
         connector.set_connect_timeout(Some(TCP_CONNECT_TIMEOUT));
         let mut client_builder = Client::builder(TokioExecutor::new());
         client_builder.set_host(false);
         let client = client_builder.build(connector);
-        info!(%address, "HTTPS proxy listening");
+        info!(address = %listener.local_addr()?, "HTTPS proxy listening");
 
+        let mut connections = JoinSet::new();
         loop {
-            let (stream, peer) = match listener.accept().await {
+            let accepted = tokio::select! {
+                result = connections.join_next(), if !connections.is_empty() => {
+                    if let Some(result) = result { result?; }
+                    continue;
+                }
+                accepted = listener.accept() => accepted,
+            };
+            let (stream, peer) = match accepted {
                 Ok(connection) => connection,
                 Err(error) => {
                     warn!(%error, "failed to accept HTTPS connection");
@@ -204,54 +277,68 @@ impl ProxyState {
                     continue;
                 }
             };
-            let tls_config = match self.current_tls_config() {
-                Ok(Some(config)) => config,
-                Ok(None) => {
-                    debug!(%peer, "dropping connection because no certificate is installed yet");
-                    continue;
-                }
-                Err(error) => {
-                    warn!(%error, "cannot read TLS configuration");
-                    continue;
-                }
+            let Some(tls_config) = self.current_tls_config()? else {
+                debug!(%peer, "dropping connection because no certificate is installed yet");
+                continue;
             };
-            let routes = self.routes.clone();
+            let proxy = self.clone();
             let client = client.clone();
-            let telemetry = self.telemetry.clone();
-            tokio::spawn(async move {
-                let handshake = async {
-                    let ssl = Ssl::new(tls_config.context())?;
-                    let mut tls = tokio_btls::SslStream::new(ssl, stream)?;
-                    timeout(TLS_HANDSHAKE_TIMEOUT, Pin::new(&mut tls).accept())
-                        .await
-                        .map_err(io::Error::other)?
-                        .map_err(io::Error::other)?;
-                    Ok::<_, ProxyError>(tls)
-                };
-                let tls = match handshake.await {
-                    Ok(tls) => tls,
-                    Err(error) => {
-                        telemetry.tls_handshake_failed();
-                        debug!(%peer, %error, "TLS handshake failed");
-                        return;
-                    }
-                };
-                let service = service_fn(move |request| {
-                    proxy_request(
-                        request,
-                        peer,
-                        routes.clone(),
-                        client.clone(),
-                        telemetry.clone(),
-                    )
-                });
-                if let Err(error) = Builder::new(TokioExecutor::new())
-                    .serve_connection_with_upgrades(TokioIo::new(tls), service)
-                    .await
-                {
-                    debug!(%peer, %error, "HTTPS connection ended with error");
-                }
+            connections.spawn(async move {
+                proxy
+                    .serve_connection(stream, peer, tls_config, client, handshake_timeout)
+                    .await;
             });
+        }
+    }
+
+    async fn serve_connection(
+        self,
+        stream: TcpStream,
+        peer: SocketAddr,
+        tls_config: Arc<SslAcceptor>,
+        client: BackendClient,
+        handshake_timeout: Duration,
+    ) {
+        let handshake = async {
+            let ssl = Ssl::new(tls_config.context())?;
+            let mut tls = tokio_btls::SslStream::new(ssl, stream)?;
+            timeout(handshake_timeout, Pin::new(&mut tls).accept())
+                .await
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?;
+            Ok::<_, ProxyError>(tls)
+        };
+        let tls = match handshake.await {
+            Ok(tls) => tls,
+            Err(error) => {
+                self.telemetry.tls_handshake_failed();
+                debug!(%peer, %error, "TLS handshake failed");
+                return;
+            }
+        };
+        let (sender, mut tunnels) = mpsc::channel(1);
+        let context = Arc::new(ConnectionContext {
+            peer,
+            client,
+            telemetry: self.telemetry,
+            tunnels: sender,
+        });
+        let routes = self.routes;
+        let service = service_fn(move |request| {
+            proxy_request(request, Arc::clone(&routes), Arc::clone(&context))
+        });
+        if let Err(error) = Builder::new(TokioExecutor::new())
+            .serve_connection_with_upgrades(TokioIo::new(tls), service)
+            .await
+        {
+            debug!(%peer, %error, "HTTPS connection ended with error");
+            return;
+        }
+        // Hyper relinquishes the HTTP/1 transport before resolving the
+        // connection future. The handoff has already been published by then.
+        // Ordinary connections leave this mailbox empty.
+        if let Ok(tunnel) = tunnels.try_recv() {
+            tunnel.relay().await;
         }
     }
 
@@ -291,10 +378,8 @@ impl ProxyState {
 
 async fn proxy_request(
     request: Request<Incoming>,
-    peer: SocketAddr,
     routes: Arc<RwLock<BTreeMap<String, Route>>>,
-    client: BackendClient,
-    telemetry: Telemetry,
+    context: Arc<ConnectionContext>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let Some(authority) = request_authority(&request) else {
         return Ok(text_response(
@@ -306,7 +391,9 @@ async fn proxy_request(
     let route = {
         let Ok(routes_guard) = routes.read() else {
             warn!(%host, "proxy route table lock is poisoned");
-            telemetry.request(&host, StatusCode::INTERNAL_SERVER_ERROR.as_u16());
+            context
+                .telemetry
+                .request(&host, StatusCode::INTERNAL_SERVER_ERROR.as_u16());
             return Ok(text_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "proxy route state unavailable\n",
@@ -322,26 +409,23 @@ async fn proxy_request(
     };
 
     let response = match route {
-        Route::Http(port) => {
-            proxy_http_request(request, peer, client, authority, &host, port, &telemetry).await
-        }
-        Route::Fanout(fanout) => fanout_request(request, &host, fanout.as_ref()).await,
+        Route::Http(port) => proxy_http_request(request, authority, &host, port, &context).await,
+        Route::Fanout(fanout) => fanout_request(request, &host, fanout.as_ref(), &context).await,
     };
-    telemetry.request(&host, response.status().as_u16());
+    context.telemetry.request(&host, response.status().as_u16());
     Ok(response)
 }
 
 async fn proxy_http_request(
     mut request: Request<Incoming>,
-    peer: SocketAddr,
-    client: BackendClient,
     authority: String,
     host: &str,
     port: u16,
-    telemetry: &Telemetry,
+    context: &ConnectionContext,
 ) -> Response<ProxyBody> {
-    let frontend_upgrade =
-        has_upgrade_headers(request.headers()).then(|| hyper::upgrade::on(&mut request));
+    let frontend_upgrade = (request.version() == Version::HTTP_11
+        && has_upgrade_headers(request.headers()))
+    .then(|| hyper::upgrade::on(&mut request));
     let path = request
         .uri()
         .path_and_query()
@@ -359,19 +443,21 @@ async fn proxy_http_request(
     if let Ok(value) = HeaderValue::from_str(&authority) {
         request.headers_mut().insert(HOST, value);
     }
-    set_forwarded_headers(request.headers_mut(), &authority, peer.ip());
+    set_forwarded_headers(request.headers_mut(), &authority, context.peer.ip());
 
-    match client.request(request).await {
+    match context.client.request(request).await {
         Ok(mut response) => {
             if let Some(frontend_upgrade) = frontend_upgrade
                 && response.status() == StatusCode::SWITCHING_PROTOCOLS
             {
                 let backend_upgrade = hyper::upgrade::on(&mut response);
-                tokio::spawn(tunnel_upgrade(
-                    frontend_upgrade,
-                    backend_upgrade,
-                    host.to_owned(),
-                ));
+                if !context.handoff(Tunnel::Http {
+                    frontend: frontend_upgrade,
+                    backend: backend_upgrade,
+                    host: host.to_owned(),
+                }) {
+                    return text_response(StatusCode::BAD_GATEWAY, "upgrade unavailable\n");
+                }
             }
             let status = response.status();
             sanitize_response_hop_by_hop(response.headers_mut(), status);
@@ -383,7 +469,7 @@ async fn proxy_http_request(
             )
         }
         Err(error) => {
-            telemetry.backend_failed(host);
+            context.telemetry.backend_failed(host);
             warn!(%host, port, %error, "backend request failed");
             text_response(StatusCode::BAD_GATEWAY, "backend unavailable\n")
         }
@@ -394,6 +480,7 @@ async fn fanout_request(
     mut request: Request<Incoming>,
     host: &str,
     fanout: &FanoutConfig,
+    context: &ConnectionContext,
 ) -> Response<ProxyBody> {
     let path = request.uri().path();
     if let Some(route) = fanout.files.iter().find(|route| route.path == path) {
@@ -426,7 +513,14 @@ async fn fanout_request(
     };
 
     let frontend = hyper::upgrade::on(&mut request);
-    tokio::spawn(tunnel_connect(frontend, backend, host.to_owned(), port));
+    if !context.handoff(Tunnel::Tcp {
+        frontend,
+        backend,
+        host: host.to_owned(),
+        port,
+    }) {
+        return text_response(StatusCode::BAD_GATEWAY, "upgrade unavailable\n");
+    }
     empty_response(StatusCode::OK)
 }
 
