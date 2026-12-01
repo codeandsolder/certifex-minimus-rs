@@ -168,23 +168,12 @@ pub async fn offer(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(registration): Json<NodeRegistration>,
 ) -> Result<Json<HandoffOfferResponse>, (StatusCode, String)> {
-    if !peer.ip().is_loopback() && peer.ip() != registration.tailscale_ip() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!(
-                "handoff offer source {} does not match claimed Tailscale address {}",
-                peer.ip(),
-                registration.tailscale_ip()
-            ),
-        ));
-    }
+    check_peer(peer.ip(), registration.tailscale_ip())?;
     let controller = Arc::clone(&state.controller);
-    complete_mutation(&state.controller.reconcile, async move {
+    finish_handoff(&state.controller, async move {
         controller.offer_handoff(registration).await
     })
     .await
-    .map(Json)
-    .map_err(|error| controller_status(&error))
 }
 
 pub async fn approve(
@@ -192,26 +181,13 @@ pub async fn approve(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(approval): Json<HandoffApproval>,
 ) -> Result<Json<HandoffApprovalResponse>, (StatusCode, String)> {
-    if approval.offer_id.trim().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "offer_id is required".to_owned()));
-    }
-    if !peer.ip().is_loopback() && peer.ip() != approval.source.tailscale_ip() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!(
-                "handoff approval source {} does not match claimed Tailscale address {}",
-                peer.ip(),
-                approval.source.tailscale_ip()
-            ),
-        ));
-    }
+    check_offer_id(&approval.offer_id)?;
+    check_peer(peer.ip(), approval.source.tailscale_ip())?;
     let controller = Arc::clone(&state.controller);
-    complete_mutation(&state.controller.reconcile, async move {
+    finish_handoff(&state.controller, async move {
         controller.approve_handoff(&approval).await
     })
     .await
-    .map(Json)
-    .map_err(|error| controller_status(&error))
 }
 
 pub async fn activate(
@@ -219,26 +195,43 @@ pub async fn activate(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(activation): Json<HandoffActivationRequest>,
 ) -> Result<Json<HandoffActivationResponse>, (StatusCode, String)> {
-    if activation.offer_id.trim().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "offer_id is required".to_owned()));
-    }
-    if !peer.ip().is_loopback() && peer.ip() != activation.tailscale_ip.ip_addr() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!(
-                "handoff activation source {} does not match claimed Tailscale address {}",
-                peer.ip(),
-                activation.tailscale_ip.ip_addr()
-            ),
-        ));
-    }
+    check_offer_id(&activation.offer_id)?;
+    check_peer(peer.ip(), activation.tailscale_ip.ip_addr())?;
     let controller = Arc::clone(&state.controller);
-    complete_mutation(&state.controller.reconcile, async move {
+    finish_handoff(&state.controller, async move {
         controller.activate_handoff(&activation).await
     })
     .await
-    .map(Json)
-    .map_err(|error| controller_status(&error))
+}
+
+async fn finish_handoff<T: Send + 'static>(
+    controller: &Controller,
+    operation: impl std::future::Future<Output = Result<T, ControllerError>> + Send + 'static,
+) -> Result<Json<T>, (StatusCode, String)> {
+    complete_mutation(&controller.reconcile, operation)
+        .await
+        .map(Json)
+        .map_err(|error| controller_status(&error))
+}
+
+fn check_offer_id(id: &str) -> Result<(), (StatusCode, String)> {
+    if id.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "offer_id is required".to_owned()));
+    }
+    Ok(())
+}
+
+fn check_peer(
+    peer: std::net::IpAddr,
+    claimed: std::net::IpAddr,
+) -> Result<(), (StatusCode, String)> {
+    if !peer.is_loopback() && peer != claimed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("handoff source {peer} does not match claimed Tailscale address {claimed}"),
+        ));
+    }
+    Ok(())
 }
 
 fn controller_status(error: &ControllerError) -> (StatusCode, String) {
@@ -505,13 +498,15 @@ impl Controller {
                 node_id: activation.node_id.as_str().to_owned(),
             });
         }
-        let prepared = handoff
+        let expected = handoff
             .prepared()
-            .ok_or_else(|| ControllerError::HandoffNotPrepared(handoff.id.clone()))?;
-        if prepared.certificate.generation != activation.generation {
+            .ok_or_else(|| ControllerError::HandoffNotPrepared(handoff.id.clone()))?
+            .certificate
+            .generation;
+        if expected != activation.generation {
             return Err(ControllerError::HandoffActivationGenerationMismatch {
                 offer_id: handoff.id,
-                expected: prepared.certificate.generation,
+                expected,
                 actual: activation.generation,
             });
         }
