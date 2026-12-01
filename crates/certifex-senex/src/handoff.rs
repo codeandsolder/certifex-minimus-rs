@@ -165,7 +165,7 @@ pub async fn load_handoffs(
 
 // A single admission boundary covers all handoff commands. Commands only
 // provide their identity, optional offer ID and the typed controller operation.
-pub(super) trait HandoffCommand: serde::de::DeserializeOwned + Send + 'static {
+pub trait HandoffCommand: serde::de::DeserializeOwned + Send + 'static {
     type Response: Serialize + Send + 'static;
 
     fn claimed_ip(&self) -> std::net::IpAddr;
@@ -215,7 +215,7 @@ impl HandoffCommand for HandoffActivationRequest {
     }
 }
 
-pub(super) async fn handle<C: HandoffCommand>(
+pub async fn handle<C: HandoffCommand>(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(command): Json<C>,
