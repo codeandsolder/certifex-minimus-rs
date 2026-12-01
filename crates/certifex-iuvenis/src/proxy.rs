@@ -759,6 +759,9 @@ fn text_response(status: StatusCode, body: &'static str) -> Response<ProxyBody> 
 }
 
 #[cfg(test)]
+mod integration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
