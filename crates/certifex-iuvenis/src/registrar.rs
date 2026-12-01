@@ -12,6 +12,7 @@ use hyper_util::{
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
+const REGISTRAR_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 
 type HttpClient = Client<HttpConnector, Full<Bytes>>;
@@ -25,7 +26,7 @@ pub enum RegistrarError {
     #[error("registrar request failed: {0}")]
     Http(#[from] hyper_util::client::legacy::Error),
     #[error("failed to read registrar response body: {0}")]
-    Body(String),
+    Body(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("registrar returned HTTP {status}: {preview}")]
     Status { status: StatusCode, preview: String },
     #[error("invalid registrar response JSON: {0}")]
@@ -42,6 +43,7 @@ impl RegistrarClient {
     pub fn new() -> Self {
         let mut connector = HttpConnector::new();
         connector.enforce_http(true);
+        connector.set_connect_timeout(Some(REGISTRAR_CONNECT_TIMEOUT));
         Self {
             client: Client::builder(TokioExecutor::new()).build(connector),
         }
@@ -98,7 +100,7 @@ impl RegistrarClient {
         let body = Limited::new(response.into_body(), MAX_RESPONSE_BODY_BYTES)
             .collect()
             .await
-            .map_err(|error| RegistrarError::Body(error.to_string()))?
+            .map_err(RegistrarError::Body)?
             .to_bytes();
         if !status.is_success() {
             return Err(RegistrarError::Status {

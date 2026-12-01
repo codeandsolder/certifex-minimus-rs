@@ -190,7 +190,7 @@ impl NodeRegistration {
             return Err(RegistrationError::CsrTooLarge);
         }
         for hostname in &self.hostnames {
-            if hostname != &hostname.to_ascii_lowercase() || validate_domain(hostname).is_err() {
+            if validate_domain(hostname).is_err() {
                 return Err(RegistrationError::InvalidHostname(hostname.clone()));
             }
         }

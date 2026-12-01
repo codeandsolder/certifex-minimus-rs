@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 
+use http::StatusCode;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use wreq::Client;
@@ -11,8 +12,10 @@ const MANAGED_COMMENT: &str = "managed by certifex-minimus-rs";
 pub enum CloudflareError {
     #[error("Cloudflare HTTP error: {0}")]
     Http(#[from] wreq::Error),
-    #[error("Cloudflare API rejected the request: {0}")]
-    Api(String),
+    #[error("Cloudflare API rejected the request (HTTP {status}): {message}")]
+    Api { status: StatusCode, message: String },
+    #[error("Cloudflare API returned success without a result")]
+    MissingResult,
     #[error("Cloudflare token cannot access zone `{0}`")]
     ZoneNotFound(String),
     #[error("multiple A records exist for `{0}`")]
@@ -211,18 +214,11 @@ impl Cloudflare {
         &self,
         response: wreq::Response,
     ) -> Result<T, CloudflareError> {
-        let response = response.error_for_status()?;
-        let envelope = response.json::<Envelope<T>>().await?;
-        if envelope.success {
-            Ok(envelope.result)
-        } else {
-            let message = envelope
-                .errors
-                .into_iter()
-                .map(|error| format!("{}: {}", error.code, error.message))
-                .collect::<Vec<_>>()
-                .join("; ");
-            Err(CloudflareError::Api(message))
+        let status = response.status();
+        let http_error = response.error_for_status_ref().err();
+        match response.json::<Envelope<T>>().await {
+            Ok(envelope) => envelope.into_result(status),
+            Err(error) => Err(http_error.unwrap_or(error).into()),
         }
     }
 }
@@ -308,9 +304,24 @@ struct RecordPatch<'a> {
 #[derive(Debug, Deserialize)]
 struct Envelope<T> {
     success: bool,
-    result: T,
+    result: Option<T>,
     #[serde(default)]
     errors: Vec<ApiError>,
+}
+
+impl<T> Envelope<T> {
+    fn into_result(self, status: StatusCode) -> Result<T, CloudflareError> {
+        if self.success && status.is_success() {
+            return self.result.ok_or(CloudflareError::MissingResult);
+        }
+        let message = self
+            .errors
+            .into_iter()
+            .map(|error| format!("{}: {}", error.code, error.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(CloudflareError::Api { status, message })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,6 +348,26 @@ mod tests {
             ttl,
             comment: comment.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn cloudflare_error_envelope_preserves_api_diagnostics_with_null_result()
+    -> Result<(), serde_json::Error> {
+        let envelope = serde_json::from_str::<Envelope<Vec<DnsRecord>>>(
+            r#"{"success":false,"result":null,"errors":[{"code":1000,"message":"invalid record"}]}"#,
+        )?;
+        assert!(matches!(
+            envelope.into_result(StatusCode::BAD_REQUEST),
+            Err(CloudflareError::Api { status: StatusCode::BAD_REQUEST, message })
+            if message == "1000: invalid record"
+        ));
+        let envelope =
+            serde_json::from_str::<Envelope<Vec<DnsRecord>>>(r#"{"success":true,"result":null}"#)?;
+        assert!(matches!(
+            envelope.into_result(StatusCode::OK),
+            Err(CloudflareError::MissingResult)
+        ));
+        Ok(())
     }
 
     #[test]

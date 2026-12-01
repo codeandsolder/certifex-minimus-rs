@@ -5,7 +5,9 @@ mod telemetry;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, io,
+    env,
+    future::Future,
+    io,
     mem::DropGuard,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -40,6 +42,8 @@ use tracing_subscriber::EnvFilter;
 
 const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 const MAX_REGISTRATION_BODY_BYTES: usize = 256 * 1024;
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const RENEWAL_FAILURE_BACKOFF_SECONDS: i64 = 6 * 60 * 60;
 
 #[derive(Debug, Parser)]
@@ -100,7 +104,7 @@ struct Controller {
     nodes: RwLock<BTreeMap<String, StoredNode>>,
     handoffs_dir: PathBuf,
     handoffs: RwLock<BTreeMap<String, handoff::StoredHandoff>>,
-    reconcile: Mutex<()>,
+    reconcile: Arc<Mutex<()>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -184,6 +188,53 @@ enum ControllerError {
     Io(#[from] std::io::Error),
     #[error("state serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("registrar mutation task failed: {0}")]
+    MutationTask(#[from] tokio::task::JoinError),
+}
+
+impl ControllerError {
+    const fn status(&self) -> StatusCode {
+        match self {
+            Self::HandoffNotFound(_) => StatusCode::NOT_FOUND,
+            Self::OutsideDomain(_)
+            | Self::ReservedHostname(_)
+            | Self::NameCollision { .. }
+            | Self::InvalidTailscaleIp(_)
+            | Self::NodeKeyMismatch(_)
+            | Self::HandoffNotNeeded
+            | Self::HandoffApprovalNotSource(_)
+            | Self::HandoffApprovalAddressMismatch { .. }
+            | Self::HandoffAwaitingApproval { .. }
+            | Self::HandoffReserved { .. }
+            | Self::HandoffOwnershipChanged(_)
+            | Self::HandoffSourcesChanged(_)
+            | Self::HandoffSourceMustKeepServing { .. }
+            | Self::HandoffNotPrepared(_)
+            | Self::HandoffActivationTargetMismatch { .. }
+            | Self::HandoffActivationGenerationMismatch { .. } => StatusCode::CONFLICT,
+            Self::Cloudflare(_) | Self::Acme(_) => StatusCode::BAD_GATEWAY,
+            Self::GenerationExhausted
+            | Self::Identity(_)
+            | Self::Io(_)
+            | Self::Json(_)
+            | Self::MutationTask(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+// Waiting for admission has no side effects and can be cancelled by a disconnected
+// client. Once admitted, the task owns the serialization guard through the last
+// external side effect and durable state update, independently of the HTTP response.
+async fn complete_mutation<T: Send + 'static>(
+    serial: &Arc<Mutex<()>>,
+    operation: impl Future<Output = Result<T, ControllerError>> + Send + 'static,
+) -> Result<T, ControllerError> {
+    let guard = Arc::clone(serial).lock_owned().await;
+    tokio::spawn(async move {
+        let _guard = guard;
+        operation.await
+    })
+    .await?
 }
 
 #[tokio::main]
@@ -209,6 +260,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let token = load_cloudflare_token(&args)?;
     let client = wreq::Client::builder()
         .redirect(wreq::redirect::Policy::limited(10))
+        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+        .timeout(UPSTREAM_REQUEST_TIMEOUT)
         .build()?;
     let cloudflare = Cloudflare::for_zone(client, token, &domain).await?;
     if let Some(ip) = registrar_ip {
@@ -382,42 +435,25 @@ async fn register(
         ));
     }
 
-    let node_id = registration.node_id.clone();
-    match state.controller.reconcile(registration).await {
-        Ok(response) => {
-            state.controller.telemetry.registration_ok();
-            info!(%node_id, "node reconciliation complete");
-            Ok(Json(response))
+    let controller = Arc::clone(&state.controller);
+    complete_mutation(&state.controller.reconcile, async move {
+        let node_id = registration.node_id.clone();
+        let result = controller.reconcile(registration).await;
+        match &result {
+            Ok(_) => {
+                controller.telemetry.registration_ok();
+                info!(%node_id, "node reconciliation complete");
+            }
+            Err(error) => {
+                controller.telemetry.registration_failed();
+                warn!(%node_id, %error, "registration reconciliation failed");
+            }
         }
-        Err(
-            error @ (ControllerError::OutsideDomain(_)
-            | ControllerError::ReservedHostname(_)
-            | ControllerError::NameCollision { .. }
-            | ControllerError::InvalidTailscaleIp(_)
-            | ControllerError::NodeKeyMismatch(_)
-            | ControllerError::HandoffNotNeeded
-            | ControllerError::HandoffNotFound(_)
-            | ControllerError::HandoffApprovalNotSource(_)
-            | ControllerError::HandoffApprovalAddressMismatch { .. }
-            | ControllerError::HandoffAwaitingApproval { .. }
-            | ControllerError::HandoffReserved { .. }
-            | ControllerError::HandoffOwnershipChanged(_)
-            | ControllerError::HandoffSourcesChanged(_)
-            | ControllerError::HandoffSourceMustKeepServing { .. }
-            | ControllerError::HandoffNotPrepared(_)
-            | ControllerError::HandoffActivationTargetMismatch { .. }
-            | ControllerError::HandoffActivationGenerationMismatch { .. }),
-        ) => {
-            state.controller.telemetry.registration_failed();
-            warn!(%node_id, %error, "rejected registration");
-            Err((StatusCode::CONFLICT, error.to_string()))
-        }
-        Err(error) => {
-            state.controller.telemetry.registration_failed();
-            warn!(%node_id, %error, "registration reconciliation failed");
-            Err((StatusCode::BAD_GATEWAY, error.to_string()))
-        }
-    }
+        result
+    })
+    .await
+    .map(Json)
+    .map_err(|error| (error.status(), error.to_string()))
 }
 
 impl Controller {
@@ -456,7 +492,7 @@ impl Controller {
             nodes: RwLock::new(nodes),
             handoffs_dir,
             handoffs: RwLock::new(handoffs),
-            reconcile: Mutex::new(()),
+            reconcile: Arc::new(Mutex::new(())),
         })
     }
 
@@ -464,7 +500,7 @@ impl Controller {
         &self,
         registration: NodeRegistration,
     ) -> Result<RegistrationResponse, ControllerError> {
-        let _serial = self.reconcile.lock().await;
+        self.recover_committing_handoffs(None).await?;
         self.validate_registration_scope(&registration).await?;
         if let Some(response) = self.reconcile_handoff(&registration).await? {
             return Ok(response);
@@ -486,18 +522,14 @@ impl Controller {
             != Some(certificate.generation))
         .then(|| certificate.clone());
         let stored = StoredNode {
-            registration: registration.clone(),
+            registration,
             certificate,
             renewal,
             released_hostnames: BTreeSet::new(),
         };
         self.persist_node(&stored).await?;
-        self.nodes
-            .write()
-            .await
-            .insert(registration.node_id.clone(), stored.clone());
         self.telemetry.node_state(
-            &registration.node_id,
+            &stored.registration.node_id,
             stored.certificate.generation,
             stored.renewal.as_ref().map(|schedule| schedule.renew_after),
             stored
@@ -505,6 +537,10 @@ impl Controller {
                 .as_ref()
                 .and_then(|schedule| schedule.ari_check_after),
         );
+        self.nodes
+            .write()
+            .await
+            .insert(stored.registration.node_id.clone(), stored);
 
         Ok(RegistrationResponse {
             certificate: response_certificate,
@@ -617,6 +653,10 @@ impl Controller {
 
     async fn maintain_renewals(&self) {
         let _serial = self.reconcile.lock().await;
+        if let Err(error) = self.recover_committing_handoffs(None).await {
+            warn!(%error, "failed to resume committed hostname handoff");
+            return;
+        }
         let node_ids = self.nodes.read().await.keys().cloned().collect::<Vec<_>>();
         for node_id in node_ids {
             if let Err(error) = self.maintain_node_renewal(&node_id).await {
@@ -924,6 +964,37 @@ mod tests {
     use certifex_core::NodeIdentity;
 
     use super::*;
+
+    #[tokio::test]
+    async fn admitted_mutation_keeps_serialization_after_request_cancellation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let serial = Arc::new(Mutex::new(()));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let request_serial = Arc::clone(&serial);
+        let request = tokio::spawn(async move {
+            complete_mutation(&request_serial, async move {
+                // Receiver lifetime is controlled by this test, not the HTTP task.
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                let _ = finished_tx.send(());
+                Ok(())
+            })
+            .await
+        });
+
+        entered_rx.await?;
+        request.abort();
+        assert!(request.await.is_err_and(|error| error.is_cancelled()));
+        assert!(serial.try_lock().is_err());
+        release_tx
+            .send(())
+            .map_err(|()| io::Error::other("mutation was cancelled"))?;
+        finished_rx.await?;
+        let _guard = serial.lock().await;
+        Ok(())
+    }
 
     #[test]
     fn node_key_continuity_is_required_until_relinquished() -> Result<(), Box<dyn std::error::Error>>

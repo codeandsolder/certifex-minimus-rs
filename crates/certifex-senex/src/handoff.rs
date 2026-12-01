@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use axum::{
@@ -16,13 +17,13 @@ use certifex_core::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::fs;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::acme::RenewalSchedule;
 
 use super::{
-    AppState, Controller, ControllerError, StoredNode, durable_replace, same_csr_public_key,
-    unix_now,
+    AppState, Controller, ControllerError, StoredNode, complete_mutation, durable_replace,
+    same_csr_public_key, unix_now,
 };
 
 const HANDOFF_OFFER_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -117,12 +118,13 @@ pub async fn offer(
             ),
         ));
     }
-    state
-        .controller
-        .offer_handoff(registration)
-        .await
-        .map(Json)
-        .map_err(|error| controller_status(&error))
+    let controller = Arc::clone(&state.controller);
+    complete_mutation(&state.controller.reconcile, async move {
+        controller.offer_handoff(registration).await
+    })
+    .await
+    .map(Json)
+    .map_err(|error| controller_status(&error))
 }
 
 pub async fn approve(
@@ -146,12 +148,13 @@ pub async fn approve(
             ),
         ));
     }
-    state
-        .controller
-        .approve_handoff(&approval)
-        .await
-        .map(Json)
-        .map_err(|error| controller_status(&error))
+    let controller = Arc::clone(&state.controller);
+    complete_mutation(&state.controller.reconcile, async move {
+        controller.approve_handoff(&approval).await
+    })
+    .await
+    .map(Json)
+    .map_err(|error| controller_status(&error))
 }
 
 pub async fn activate(
@@ -175,24 +178,20 @@ pub async fn activate(
             ),
         ));
     }
-    state
-        .controller
-        .activate_handoff(&activation)
-        .await
-        .map(Json)
-        .map_err(|error| controller_status(&error))
+    let controller = Arc::clone(&state.controller);
+    complete_mutation(&state.controller.reconcile, async move {
+        controller.activate_handoff(&activation).await
+    })
+    .await
+    .map(Json)
+    .map_err(|error| controller_status(&error))
 }
 
 fn controller_status(error: &ControllerError) -> (StatusCode, String) {
-    let status = match error {
-        ControllerError::HandoffNotFound(_) => StatusCode::NOT_FOUND,
-        ControllerError::Io(_)
-        | ControllerError::Json(_)
-        | ControllerError::Cloudflare(_)
-        | ControllerError::Acme(_)
-        | ControllerError::Identity(_) => StatusCode::BAD_GATEWAY,
-        _ => StatusCode::CONFLICT,
-    };
+    let status = error.status();
+    if status.is_server_error() {
+        warn!(%error, "hostname handoff operation failed");
+    }
     (status, error.to_string())
 }
 
@@ -201,7 +200,7 @@ impl Controller {
         &self,
         mut registration: NodeRegistration,
     ) -> Result<HandoffOfferResponse, ControllerError> {
-        let _serial = self.reconcile.lock().await;
+        self.recover_committing_handoffs(None).await?;
         self.validate_registration_scope(&registration).await?;
         self.prune_expired_handoffs().await?;
         self.reject_reserved_names(&registration).await?;
@@ -269,7 +268,7 @@ impl Controller {
         &self,
         approval: &HandoffApproval,
     ) -> Result<HandoffApprovalResponse, ControllerError> {
-        let _serial = self.reconcile.lock().await;
+        self.recover_committing_handoffs(None).await?;
         self.prune_expired_handoffs().await?;
         let mut handoff = self
             .handoffs
@@ -425,7 +424,8 @@ impl Controller {
         &self,
         activation: &HandoffActivationRequest,
     ) -> Result<HandoffActivationResponse, ControllerError> {
-        let _serial = self.reconcile.lock().await;
+        self.recover_committing_handoffs(Some(&activation.offer_id))
+            .await?;
         let handoff = self
             .handoffs
             .read()
@@ -638,6 +638,33 @@ impl Controller {
         Ok(())
     }
 
+    // The durable committing marker is written only after explicit activation.
+    // Finish such operations even if the destination never sends another request.
+    // The caller holds the global mutation lock throughout recovery.
+    pub(super) async fn recover_committing_handoffs(
+        &self,
+        except: Option<&str>,
+    ) -> Result<(), ControllerError> {
+        let pending = self
+            .handoffs
+            .read()
+            .await
+            .values()
+            .filter(|handoff| handoff.committing && except != Some(handoff.id.as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        for handoff in pending {
+            let prepared = handoff
+                .prepared
+                .as_ref()
+                .ok_or_else(|| ControllerError::HandoffNotPrepared(handoff.id.clone()))?;
+            let mut registration = handoff.target.clone();
+            registration.installed_generation = Some(prepared.certificate.generation);
+            self.commit_handoff(&handoff, &registration).await?;
+        }
+        Ok(())
+    }
+
     async fn commit_handoff(
         &self,
         handoff: &StoredHandoff,
@@ -649,22 +676,25 @@ impl Controller {
             .ok_or_else(|| ControllerError::HandoffNotFound(handoff.id.clone()))?;
         self.validate_handoff_sources(handoff).await?;
 
-        let current = self.nodes.read().await.clone();
-        let mut source_updates = Vec::with_capacity(handoff.sources.len());
-        for (source_id, names) in &handoff.sources {
-            let mut source = current
-                .get(source_id)
-                .cloned()
-                .ok_or_else(|| ControllerError::HandoffOwnershipChanged(source_id.clone()))?;
-            for name in names {
-                if source.registration.hostnames.contains(name) {
-                    source.released_hostnames.insert(name.clone());
-                } else if !source.released_hostnames.contains(name) {
-                    return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
+        let source_updates = {
+            let current = self.nodes.read().await;
+            let mut source_updates = Vec::with_capacity(handoff.sources.len());
+            for (source_id, names) in &handoff.sources {
+                let mut source = current
+                    .get(source_id)
+                    .cloned()
+                    .ok_or_else(|| ControllerError::HandoffOwnershipChanged(source_id.clone()))?;
+                for name in names {
+                    if source.registration.hostnames.contains(name) {
+                        source.released_hostnames.insert(name.clone());
+                    } else if !source.released_hostnames.contains(name) {
+                        return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
+                    }
                 }
+                source_updates.push((source_id.clone(), source));
             }
-            source_updates.push((source_id.clone(), source));
-        }
+            source_updates
+        };
         let target = StoredNode {
             registration: registration.clone(),
             certificate: prepared.certificate.clone(),
@@ -718,10 +748,13 @@ impl Controller {
     async fn delete_handoff(&self, id: &str) -> Result<(), ControllerError> {
         let path = self.handoff_path(id);
         match fs::remove_file(path).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
+        // A reboot must not resurrect an already-completed commit record.
+        fs::File::open(&self.handoffs_dir).await?.sync_all().await?;
+        Ok(())
     }
 
     fn handoff_path(&self, id: &str) -> PathBuf {

@@ -24,8 +24,10 @@ pub enum CertificateError {
     PublicKeyMismatch,
     #[error("invalid DNS name `{0}`")]
     InvalidDnsName(String),
-    #[error("certificate failed public trust validation for `{name}`: {source}")]
-    Trust { name: String, source: webpki::Error },
+    #[error("certificate failed public trust validation: {source}")]
+    Trust { source: webpki::Error },
+    #[error("certificate failed subject name validation for `{name}`: {source}")]
+    SubjectName { name: String, source: webpki::Error },
 }
 
 /// Validates a certificate bundle before it is installed on a node.
@@ -65,7 +67,11 @@ pub fn validate_bundle(
         .ok_or(CertificateError::CertificateNamesMismatch)?;
     let mut certificate_names = exact_dns_names(&san.value.general_names)?;
     certificate_names.sort_unstable();
-    if certificate_names != expected_names {
+    if !certificate_names
+        .iter()
+        .copied()
+        .eq(expected_names.iter().map(String::as_str))
+    {
         return Err(CertificateError::CertificateNamesMismatch);
     }
 
@@ -78,37 +84,37 @@ pub fn validate_bundle(
     let end_entity = EndEntityCert::try_from(leaf_der)
         .map_err(|error| CertificateError::X509(error.to_string()))?;
     let intermediates = &certificates[1..];
+    // Path and signature validation do not depend on the DNS name.
+    let _verified = end_entity
+        .verify_for_usage(
+            ALL_VERIFICATION_ALGS,
+            webpki_roots::TLS_SERVER_ROOTS,
+            intermediates,
+            UnixTime::now(),
+            KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .map_err(|source| CertificateError::Trust { source })?;
     for name in expected_names {
-        let server_name = ServerName::try_from(name.clone())
+        let server_name = ServerName::try_from(name.as_str())
             .map_err(|_| CertificateError::InvalidDnsName(name.clone()))?;
-        let trust_error = |source| CertificateError::Trust {
-            name: name.clone(),
-            source,
-        };
-        let _verified = end_entity
-            .verify_for_usage(
-                ALL_VERIFICATION_ALGS,
-                webpki_roots::TLS_SERVER_ROOTS,
-                intermediates,
-                UnixTime::now(),
-                KeyUsage::server_auth(),
-                None,
-                None,
-            )
-            .map_err(trust_error)?;
         end_entity
             .verify_is_valid_for_subject_name(&server_name)
-            .map_err(trust_error)?;
+            .map_err(|source| CertificateError::SubjectName {
+                name: name.clone(),
+                source,
+            })?;
     }
 
     Ok(())
 }
 
-fn exact_dns_names(names: &[GeneralName<'_>]) -> Result<Vec<String>, CertificateError> {
+fn exact_dns_names<'a>(names: &[GeneralName<'a>]) -> Result<Vec<&'a str>, CertificateError> {
     names
         .iter()
         .map(|name| match name {
-            GeneralName::DNSName(name) => Ok((*name).to_owned()),
+            GeneralName::DNSName(name) => Ok(*name),
             _ => Err(CertificateError::NonDnsSan),
         })
         .collect()
@@ -142,10 +148,7 @@ mod tests {
             GeneralName::DNSName("one.example"),
             GeneralName::DNSName("two.example"),
         ];
-        assert_eq!(
-            exact_dns_names(&names)?,
-            vec!["one.example".to_owned(), "two.example".to_owned()]
-        );
+        assert_eq!(exact_dns_names(&names)?, vec!["one.example", "two.example"]);
         Ok(())
     }
 

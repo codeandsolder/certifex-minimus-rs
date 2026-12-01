@@ -87,7 +87,10 @@ impl Telemetry {
 
     pub fn certificate_installed(&self, generation: u64) {
         if let Some(inner) = &self.inner {
-            inner.increment(&inner.metrics.certificate_installs);
+            inner
+                .metrics
+                .certificate_installs
+                .fetch_add(1, Ordering::Relaxed);
             inner
                 .metrics
                 .certificate_generation
@@ -135,7 +138,9 @@ impl Inner {
     }
 
     fn mark_dirty(&self) {
-        self.metrics.dirty.store(true, Ordering::Release);
+        // Every producer must be in the release sequence observed by the
+        // flush worker, including when another producer already set dirty.
+        self.metrics.dirty.fetch_or(true, Ordering::Release);
     }
 
     fn flush_if_dirty(&self) {

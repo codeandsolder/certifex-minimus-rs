@@ -89,13 +89,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     prepare_proxy(&args, &proxy)?;
 
     let result = if args.once {
-        let result = reconcile(&client, &args, &proxy, tailscale_ip).await;
+        let result = match tokio::fs::read(&args.config).await {
+            Ok(bytes) => reconcile(&client, &args, &proxy, tailscale_ip, &bytes).await,
+            Err(error) => Err(error.into()),
+        };
         if result.is_ok() {
             proxy.telemetry().reconcile_ok();
         } else {
             proxy.telemetry().reconcile_failed();
         }
-        result.map(|_| ())
+        result
     } else {
         tokio::select! {
             result = proxy.serve(tailscale_ip, args.https_port) => result.map_err(Into::into),
@@ -170,17 +173,25 @@ async fn reconciliation_loop(
     proxy: &ProxyState,
     bound_tailscale_ip: IpAddr,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut baseline = tokio::fs::read(&args.config).await.unwrap_or_default();
     loop {
         if let Ok(current_ip) = detect_tailscale_ip()
             && current_ip != bound_tailscale_ip
         {
             return Err(tailscale_ip_changed(bound_tailscale_ip, current_ip).into());
         }
-        let delay = match reconcile(client, args, proxy, bound_tailscale_ip).await {
-            Ok(config_bytes) => {
+        // Track the last attempted configuration even on failure. Otherwise a
+        // single edit that causes reconciliation to fail defeats retry backoff
+        // on every subsequent config poll.
+        let (baseline, result) = match tokio::fs::read(&args.config).await {
+            Ok(bytes) => {
+                let result = reconcile(client, args, proxy, bound_tailscale_ip, &bytes).await;
+                (Some(bytes), result)
+            }
+            Err(error) => (None, Err(error.into())),
+        };
+        let delay = match result {
+            Ok(()) => {
                 proxy.telemetry().reconcile_ok();
-                baseline = config_bytes;
                 Duration::from_secs(args.poll_seconds.saturating_add(fastrand::u64(0..=900)))
             }
             Err(error) => {
@@ -191,7 +202,7 @@ async fn reconciliation_loop(
         };
         wait_for_reconcile_trigger(
             &args.config,
-            &baseline,
+            baseline.as_deref(),
             delay,
             args.config_check_seconds,
             bound_tailscale_ip,
@@ -229,9 +240,9 @@ async fn reconcile(
     args: &Args,
     proxy: &ProxyState,
     tailscale_ip: IpAddr,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let config_bytes = tokio::fs::read(&args.config).await?;
-    let config: NodeConfig = toml::from_str(std::str::from_utf8(&config_bytes)?)?;
+    config_bytes: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config: NodeConfig = toml::from_str(std::str::from_utf8(config_bytes)?)?;
     let hostnames = config.hostnames()?;
     proxy.set_routes(&config)?;
     fs::create_dir_all(&args.state_dir)?;
@@ -317,31 +328,38 @@ async fn reconcile(
             "registration reconciled"
         );
     }
-    Ok(config_bytes)
+    Ok(())
 }
 
 async fn wait_for_reconcile_trigger(
     path: &Path,
-    baseline: &[u8],
+    baseline: Option<&[u8]>,
     timeout: Duration,
     check_seconds: u64,
     bound_tailscale_ip: IpAddr,
 ) {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
     let check = Duration::from_secs(check_seconds.max(1));
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return;
         }
         sleep(check.min(remaining)).await;
-        match tokio::fs::read(path).await {
-            Ok(current) if current == baseline => {}
-            _ => return,
+        let current = tokio::fs::read(path).await;
+        if config_changed(baseline, &current) {
+            return;
         }
         if detect_tailscale_ip().is_ok_and(|current_ip| current_ip != bound_tailscale_ip) {
             return;
         }
+    }
+}
+
+fn config_changed(baseline: Option<&[u8]>, current: &io::Result<Vec<u8>>) -> bool {
+    match current {
+        Ok(bytes) => baseline != Some(bytes.as_slice()),
+        Err(_) => baseline.is_some(),
     }
 }
 
@@ -580,6 +598,22 @@ mod tests {
         assert_eq!(fs::read_dir(&directory)?.count(), 1);
 
         fs::remove_dir_all(directory)
+    }
+
+    #[test]
+    fn unchanged_invalid_or_unreadable_config_does_not_defeat_retry_backoff() {
+        let invalid = b"invalid toml";
+        assert!(!config_changed(Some(invalid), &Ok(invalid.to_vec())));
+        assert!(config_changed(Some(invalid), &Ok(b"fixed".to_vec())));
+        assert!(config_changed(
+            Some(invalid),
+            &Err(io::Error::from(io::ErrorKind::NotFound))
+        ));
+        assert!(!config_changed(
+            None,
+            &Err(io::Error::from(io::ErrorKind::NotFound))
+        ));
+        assert!(config_changed(None, &Ok(invalid.to_vec())));
     }
 
     #[test]
