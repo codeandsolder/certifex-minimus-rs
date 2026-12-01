@@ -6,9 +6,10 @@ use std::{
 };
 
 use axum::{
-    Json,
-    extract::{ConnectInfo, State},
+    Json, Router,
+    extract::{ConnectInfo, DefaultBodyLimit, State},
     http::StatusCode,
+    routing::post,
 };
 use certifex_core::{
     HandoffActivationRequest, HandoffActivationResponse, HandoffApproval, HandoffApprovalResponse,
@@ -163,9 +164,20 @@ pub async fn load_handoffs(
     Ok(result)
 }
 
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/handoff/offer", post(handle::<NodeRegistration>))
+        .route("/v1/handoff/approve", post(handle::<HandoffApproval>))
+        .route(
+            "/v1/handoff/activate",
+            post(handle::<HandoffActivationRequest>),
+        )
+        .layer(DefaultBodyLimit::max(super::MAX_REGISTRATION_BODY_BYTES))
+}
+
 // A single admission boundary covers all handoff commands. Commands only
 // provide their identity, optional offer ID and the typed controller operation.
-pub trait HandoffCommand: serde::de::DeserializeOwned + Send + 'static {
+trait HandoffCommand: serde::de::DeserializeOwned + Send + 'static {
     type Response: Serialize + Send + 'static;
 
     fn claimed_ip(&self) -> std::net::IpAddr;
@@ -215,7 +227,7 @@ impl HandoffCommand for HandoffActivationRequest {
     }
 }
 
-pub async fn handle<C: HandoffCommand>(
+async fn handle<C: HandoffCommand>(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(command): Json<C>,
