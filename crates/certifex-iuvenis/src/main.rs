@@ -63,7 +63,7 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
         .init();
@@ -113,7 +113,7 @@ async fn run_handoff_command(
     client: &RegistrarClient,
     args: &Args,
     tailscale_ip: IpAddr,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config: NodeConfig = toml::from_str(&fs::read_to_string(&args.config)?)?;
     let registrar = config.registrar_url()?;
 
@@ -172,7 +172,7 @@ async fn reconciliation_loop(
     args: &Args,
     proxy: &ProxyState,
     bound_tailscale_ip: IpAddr,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     loop {
         if let Ok(current_ip) = detect_tailscale_ip()
             && current_ip != bound_tailscale_ip
@@ -211,7 +211,10 @@ async fn reconciliation_loop(
     }
 }
 
-fn prepare_proxy(args: &Args, proxy: &ProxyState) -> Result<(), Box<dyn std::error::Error>> {
+fn prepare_proxy(
+    args: &Args,
+    proxy: &ProxyState,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config: NodeConfig = toml::from_str(&fs::read_to_string(&args.config)?)?;
     proxy.set_routes(&config)?;
     fs::create_dir_all(&args.state_dir)?;
@@ -241,15 +244,18 @@ async fn reconcile(
     proxy: &ProxyState,
     tailscale_ip: IpAddr,
     config_bytes: &[u8],
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config: NodeConfig = toml::from_str(std::str::from_utf8(config_bytes)?)?;
     let hostnames = config.hostnames()?;
     proxy.set_routes(&config)?;
-    fs::create_dir_all(&args.state_dir)?;
-
-    let key_path = args.state_dir.join("node-key.pem");
-    let identity = load_or_create_identity(&key_path)?;
-    let csr_pem = identity.csr_pem(&hostnames)?;
+    let state_dir = args.state_dir.clone();
+    let (identity, hostnames, csr_pem) = tokio::task::spawn_blocking(move || {
+        fs::create_dir_all(&state_dir)?;
+        let identity = load_or_create_identity(&state_dir.join("node-key.pem"))?;
+        let csr_pem = identity.csr_pem(&hostnames)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((identity, hostnames, csr_pem))
+    })
+    .await??;
     let installed_generation = proxy.installed_generation()?;
     let registration = NodeRegistration {
         node_id: config.node_id.clone(),
@@ -264,7 +270,8 @@ async fn reconcile(
 
     if registration.hostnames.is_empty() {
         proxy.clear_tls()?;
-        clear_certificate_state(&args.state_dir)?;
+        let state_dir = args.state_dir.clone();
+        tokio::task::spawn_blocking(move || clear_certificate_state(&state_dir)).await??;
         info!(
             node_id = %config.node_id,
             "registration relinquished all hostnames and disabled TLS ingress"
@@ -277,25 +284,34 @@ async fn reconcile(
             )
             .into());
         }
-        certificate::validate_bundle(&certificate, &registration.hostnames, &identity)?;
-        install_certificate(&args.state_dir, &certificate)?;
-        proxy.reload_tls(&args.state_dir, Some(certificate.generation))?;
-        proxy
-            .telemetry()
-            .certificate_installed(certificate.generation);
+        let generation = certificate.generation;
+        if response
+            .handoff_activation
+            .as_ref()
+            .is_some_and(|activation| activation.generation != generation)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "handoff activation generation differs from received certificate",
+            )
+            .into());
+        }
+        let state_dir = args.state_dir.clone();
+        let tls_proxy = proxy.clone();
+        tokio::task::spawn_blocking(move || {
+            certificate::validate_bundle(&certificate, &registration.hostnames, &identity)?;
+            install_certificate(&state_dir, &certificate)?;
+            tls_proxy.reload_tls(&state_dir, Some(generation))?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .await??;
+        proxy.telemetry().certificate_installed(generation);
         info!(
             node_id = %config.node_id,
-            generation = certificate.generation,
+            generation = generation,
             "validated, installed, and activated certificate generation"
         );
         if let Some(activation) = response.handoff_activation {
-            if activation.generation != certificate.generation {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "handoff activation generation differs from installed certificate",
-                )
-                .into());
-            }
             client
                 .activate_handoff(
                     &format!("{}/v1/handoff/activate", config.registrar_url()?),
@@ -303,13 +319,13 @@ async fn reconcile(
                         offer_id: activation.offer_id,
                         node_id: config.node_id.clone(),
                         tailscale_ip,
-                        generation: certificate.generation,
+                        generation,
                     },
                 )
                 .await?;
             info!(
                 node_id = %config.node_id,
-                generation = certificate.generation,
+                generation = generation,
                 "hostname handoff committed after destination certificate activation"
             );
         }
@@ -357,10 +373,7 @@ async fn wait_for_reconcile_trigger(
 }
 
 fn config_changed(baseline: Option<&[u8]>, current: &io::Result<Vec<u8>>) -> bool {
-    match current {
-        Ok(bytes) => baseline != Some(bytes.as_slice()),
-        Err(_) => baseline.is_some(),
-    }
+    baseline != current.as_deref().ok()
 }
 
 fn tailscale_ip_changed(bound: IpAddr, current: IpAddr) -> io::Error {
@@ -372,7 +385,9 @@ fn tailscale_ip_changed(bound: IpAddr, current: IpAddr) -> io::Error {
     )
 }
 
-fn load_or_create_identity(path: &Path) -> Result<NodeIdentity, Box<dyn std::error::Error>> {
+fn load_or_create_identity(
+    path: &Path,
+) -> Result<NodeIdentity, Box<dyn std::error::Error + Send + Sync>> {
     match fs::read_to_string(path) {
         Ok(pem) => return Ok(NodeIdentity::from_private_key_pem(&pem)?),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
