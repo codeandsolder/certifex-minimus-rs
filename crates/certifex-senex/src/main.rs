@@ -310,9 +310,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(listen = %args.listen, "certifex-senex listening");
     // Neither root service may silently disappear. The maintenance future
     // shares the HTTP server's lifetime; a panic propagates to main.
+    let renewal = renewal_loop(
+        controller,
+        Duration::from_secs(args.renewal_check_seconds.max(1)),
+    );
     tokio::select! {
         result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => result.map_err(Into::into),
-        () = renewal_loop(controller, Duration::from_secs(args.renewal_check_seconds.max(1))) => {
+        () = renewal => {
             Err(io::Error::other("registrar renewal loop exited").into())
         }
     }
