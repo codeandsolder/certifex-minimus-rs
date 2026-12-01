@@ -1,4 +1,3 @@
-use certifex_core::Generation;
 use std::{
     collections::BTreeMap,
     convert::Infallible,
@@ -18,7 +17,7 @@ use btls::{
     x509::X509,
 };
 use bytes::Bytes;
-use certifex_core::{CertificateBundle, ConfigError, FanoutConfig, NodeConfig, TcpRangeRoute};
+use certifex_core::{CertificateBundle, FanoutConfig, Generation, NodeConfig, TcpRangeRoute};
 use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::{
@@ -82,8 +81,6 @@ pub enum ProxyError {
     PoisonedTlsLock,
     #[error("proxy route table lock is poisoned")]
     PoisonedRoutesLock,
-    #[error("service configuration is invalid: {0}")]
-    Config(#[from] ConfigError),
 }
 
 pub struct ActiveTls {
@@ -116,14 +113,14 @@ impl ProxyState {
     /// Replaces the hostname routing table from the current node configuration.
     ///
     /// # Errors
-    /// Returns an error if the node configuration is invalid.
+    /// Returns an error if the route table lock is poisoned.
     pub fn set_routes(&self, config: &NodeConfig) -> Result<(), ProxyError> {
-        let domain = config.canonical_domain()?;
+        let domain = config.canonical_domain();
         let mut routes = BTreeMap::new();
-        for (label, port) in &config.services {
-            routes.insert(format!("{label}.{domain}"), Route::Http(*port));
+        for (label, port) in config.services() {
+            routes.insert(format!("{label}.{domain}"), Route::Http(port.get()));
         }
-        for (label, fanout) in &config.fanouts {
+        for (label, fanout) in config.fanouts() {
             routes.insert(
                 format!("{label}.{domain}"),
                 Route::Fanout(Arc::new(fanout.clone())),

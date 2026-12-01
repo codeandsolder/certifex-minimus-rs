@@ -1,4 +1,3 @@
-use certifex_core::Generation;
 mod certificate;
 mod proxy;
 mod registrar;
@@ -6,7 +5,7 @@ mod telemetry;
 
 use std::{
     fs, io,
-    net::{IpAddr, Ipv4Addr},
+    net::IpAddr,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -116,19 +115,20 @@ async fn run_handoff_command(
     tailscale_ip: IpAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config: NodeConfig = toml::from_str(&fs::read_to_string(&args.config)?)?;
-    let registrar = config.registrar_url()?;
+    let registrar = config.registrar_url();
 
     if args.offer_handoff {
-        let hostnames = config.hostnames()?;
+        let hostnames = config.hostnames().to_vec();
         fs::create_dir_all(&args.state_dir)?;
         let identity = load_or_create_identity(&args.state_dir.join("node-key.pem"))?;
-        let registration = NodeRegistration {
-            node_id: config.node_id.clone(),
+        let csr_pem = identity.csr_pem(&hostnames)?;
+        let registration = NodeRegistration::new(
+            config.node_id().to_owned(),
             tailscale_ip,
-            csr_pem: identity.csr_pem(&hostnames)?,
             hostnames,
-            installed_generation: None,
-        };
+            csr_pem,
+            None,
+        )?;
         let response = client
             .offer_handoff(&format!("{registrar}/v1/handoff/offer"), &registration)
             .await?;
@@ -140,18 +140,19 @@ async fn run_handoff_command(
     }
 
     if let Some(offer_id) = &args.approve_handoff {
-        let hostnames = config.hostnames()?;
+        let hostnames = config.hostnames().to_vec();
         fs::create_dir_all(&args.state_dir)?;
         let identity = load_or_create_identity(&args.state_dir.join("node-key.pem"))?;
+        let csr_pem = identity.csr_pem(&hostnames)?;
         let approval = HandoffApproval {
             offer_id: offer_id.clone(),
-            source: NodeRegistration {
-                node_id: config.node_id.clone(),
+            source: NodeRegistration::new(
+                config.node_id().to_owned(),
                 tailscale_ip,
-                csr_pem: identity.csr_pem(&hostnames)?,
                 hostnames,
-                installed_generation: None,
-            },
+                csr_pem,
+                None,
+            )?,
         };
         let response = client
             .approve_handoff(&format!("{registrar}/v1/handoff/approve"), &approval)
@@ -219,7 +220,7 @@ fn prepare_proxy(
     fs::create_dir_all(&args.state_dir)?;
     let key_path = args.state_dir.join("node-key.pem");
     let identity = load_or_create_identity(&key_path)?;
-    if !config.hostnames()?.is_empty() {
+    if !config.hostnames().is_empty() {
         let restored = (|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
             let Some(bundle) = read_certificate(&args.state_dir)? else {
                 return Ok(None);
@@ -254,7 +255,7 @@ async fn reconcile(
     config_bytes: &[u8],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config: NodeConfig = toml::from_str(std::str::from_utf8(config_bytes)?)?;
-    let hostnames = config.hostnames()?;
+    let hostnames = config.hostnames().to_vec();
     proxy.set_routes(&config)?;
     let state_dir = args.state_dir.clone();
     let (identity, hostnames, csr_pem) = tokio::task::spawn_blocking(move || {
@@ -265,38 +266,38 @@ async fn reconcile(
     })
     .await??;
     let installed_generation = proxy.installed_generation()?;
-    let registration = NodeRegistration {
-        node_id: config.node_id.clone(),
+    let registration = NodeRegistration::new(
+        config.node_id().to_owned(),
         tailscale_ip,
         hostnames,
         csr_pem,
         installed_generation,
-    };
+    )?;
 
-    let endpoint = format!("{}/v2/register", config.registrar_url()?);
+    let endpoint = format!("{}/v2/register", config.registrar_url());
     let response = client.register(&endpoint, &registration).await?;
 
     let (certificate, offer_id) = match response {
-        RegistrationResponse::Deregistered if registration.hostnames.is_empty() => {
+        RegistrationResponse::Deregistered if registration.hostnames().is_empty() => {
             let state_dir = args.state_dir.clone();
             tokio::task::spawn_blocking(move || clear_certificate_state(&state_dir)).await??;
             proxy.clear_tls()?;
-            info!(node_id = %config.node_id, "registration relinquished all hostnames and disabled TLS ingress");
+            info!(node_id = %config.node_id(), "registration relinquished all hostnames and disabled TLS ingress");
             return Ok(());
         }
         RegistrationResponse::Unchanged
-            if !registration.hostnames.is_empty() && installed_generation.is_some() =>
+            if !registration.hostnames().is_empty() && installed_generation.is_some() =>
         {
-            info!(node_id = %config.node_id, ?installed_generation, "registration reconciled");
+            info!(node_id = %config.node_id(), ?installed_generation, "registration reconciled");
             return Ok(());
         }
-        RegistrationResponse::Install { certificate } if !registration.hostnames.is_empty() => {
+        RegistrationResponse::Install { certificate } if !registration.hostnames().is_empty() => {
             (certificate, None)
         }
         RegistrationResponse::ActivateHandoff {
             certificate,
             offer_id,
-        } if !registration.hostnames.is_empty() => (certificate, Some(offer_id)),
+        } if !registration.hostnames().is_empty() => (certificate, Some(offer_id)),
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -316,7 +317,7 @@ async fn reconcile(
     let state_dir = args.state_dir.clone();
     let tls_proxy = proxy.clone();
     tokio::task::spawn_blocking(move || {
-        certificate::validate_bundle(&certificate, &registration.hostnames, &identity)?;
+        certificate::validate_bundle(&certificate, registration.hostnames(), &identity)?;
         let active = ProxyState::prepare_tls(&certificate, &identity.private_key_pem())?;
         install_certificate(&state_dir, &certificate)?;
         tls_proxy.activate_tls(active)?;
@@ -324,20 +325,20 @@ async fn reconcile(
     })
     .await??;
     proxy.telemetry().certificate_installed(generation);
-    info!(node_id = %config.node_id, %generation, "validated, installed, and activated certificate generation");
+    info!(node_id = %config.node_id(), %generation, "validated, installed, and activated certificate generation");
     if let Some(offer_id) = offer_id {
         client
             .activate_handoff(
-                &format!("{}/v1/handoff/activate", config.registrar_url()?),
+                &format!("{}/v1/handoff/activate", config.registrar_url()),
                 &HandoffActivationRequest {
                     offer_id,
-                    node_id: config.node_id.clone(),
-                    tailscale_ip,
+                    node_id: config.node_id().to_owned().try_into()?,
+                    tailscale_ip: tailscale_ip.try_into()?,
                     generation,
                 },
             )
             .await?;
-        info!(node_id = %config.node_id, %generation, "hostname handoff committed after destination certificate activation");
+        info!(node_id = %config.node_id(), %generation, "hostname handoff committed after destination certificate activation");
     }
     Ok(())
 }
@@ -478,7 +479,7 @@ fn detect_tailscale_ip() -> io::Result<IpAddr> {
         let IpAddr::V4(ip) = interface.ip() else {
             continue;
         };
-        if !is_tailscale_ipv4(ip) {
+        if !certifex_core::is_tailscale_ipv4(IpAddr::V4(ip)) {
             continue;
         }
         if interface.name.to_ascii_lowercase().contains("tailscale") {
@@ -500,11 +501,6 @@ fn detect_tailscale_ip() -> io::Result<IpAddr> {
             "multiple CGNAT IPv4 addresses found without an identifiable Tailscale interface",
         )),
     }
-}
-
-fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    octets[0] == 100 && (64..=127).contains(&octets[1])
 }
 
 #[cfg(unix)]
@@ -554,6 +550,8 @@ fn write_private_key(path: &Path, pem: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use certifex_core::Generation;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn atomic_write_replaces_state_without_leaving_temp_files() -> io::Result<()> {
@@ -664,9 +662,17 @@ mod tests {
 
     #[test]
     fn recognizes_tailscale_ipv4_range() {
-        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
-        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
-        assert!(!is_tailscale_ipv4(Ipv4Addr::new(100, 63, 255, 255)));
-        assert!(!is_tailscale_ipv4(Ipv4Addr::new(100, 128, 0, 1)));
+        assert!(certifex_core::is_tailscale_ipv4(IpAddr::V4(Ipv4Addr::new(
+            100, 64, 0, 1
+        ))));
+        assert!(certifex_core::is_tailscale_ipv4(IpAddr::V4(Ipv4Addr::new(
+            100, 127, 255, 254
+        ))));
+        assert!(!certifex_core::is_tailscale_ipv4(IpAddr::V4(
+            Ipv4Addr::new(100, 63, 255, 255)
+        )));
+        assert!(!certifex_core::is_tailscale_ipv4(IpAddr::V4(
+            Ipv4Addr::new(100, 128, 0, 1)
+        )));
     }
 }

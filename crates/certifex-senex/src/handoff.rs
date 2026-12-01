@@ -1,4 +1,3 @@
-use certifex_core::Generation;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -13,7 +12,7 @@ use axum::{
 };
 use certifex_core::{
     HandoffActivationRequest, HandoffActivationResponse, HandoffApproval, HandoffApprovalResponse,
-    HandoffOfferResponse, IdentityError, NodeRegistration, RegistrationResponse,
+    HandoffOfferResponse, NodeRegistration, RegistrationResponse,
 };
 use serde::{Deserialize, Serialize};
 use tokio::fs;
@@ -22,8 +21,7 @@ use tracing::{info, warn};
 use crate::acme::RenewalSchedule;
 
 use super::{
-    AppState, Controller, ControllerError, StoredNode, complete_mutation, durable_replace,
-    same_csr_public_key, unix_now,
+    AppState, Controller, ControllerError, StoredNode, complete_mutation, durable_replace, unix_now,
 };
 
 const HANDOFF_OFFER_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
@@ -93,10 +91,7 @@ impl StoredHandoff {
     }
 
     fn validate(&self) -> bool {
-        if self.sources.is_empty()
-            || self.target.validate().is_err()
-            || self.sources.contains_key(&self.target.node_id)
-        {
+        if self.sources.is_empty() || self.sources.contains_key(self.target.node_id()) {
             return false;
         }
         let mut moved = BTreeSet::new();
@@ -104,7 +99,7 @@ impl StoredHandoff {
             names.is_empty()
                 || names
                     .iter()
-                    .any(|name| !self.target.hostnames.contains(name) || !moved.insert(name))
+                    .any(|name| !self.target.hostnames().contains(name) || !moved.insert(name))
         }) {
             return false;
         }
@@ -117,7 +112,7 @@ impl StoredHandoff {
             }
             HandoffPhase::Approved => true,
             HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle } => {
-                bundle.certificate.hostnames == self.target.hostnames
+                bundle.certificate.hostnames == self.target.hostnames()
             }
         }
     }
@@ -135,7 +130,7 @@ impl StoredHandoff {
     fn response(&self) -> HandoffOfferResponse {
         HandoffOfferResponse {
             offer_id: self.id.clone(),
-            target_node_id: self.target.node_id.clone(),
+            target_node_id: self.target.node_id().to_owned(),
             source_node_ids: self.sources.keys().cloned().collect(),
             hostnames: self.moved_hostnames(),
         }
@@ -173,16 +168,13 @@ pub async fn offer(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(registration): Json<NodeRegistration>,
 ) -> Result<Json<HandoffOfferResponse>, (StatusCode, String)> {
-    if let Err(error) = registration.validate() {
-        return Err((StatusCode::BAD_REQUEST, error.to_string()));
-    }
-    if !peer.ip().is_loopback() && peer.ip() != registration.tailscale_ip {
+    if !peer.ip().is_loopback() && peer.ip() != registration.tailscale_ip() {
         return Err((
             StatusCode::FORBIDDEN,
             format!(
                 "handoff offer source {} does not match claimed Tailscale address {}",
                 peer.ip(),
-                registration.tailscale_ip
+                registration.tailscale_ip()
             ),
         ));
     }
@@ -203,16 +195,13 @@ pub async fn approve(
     if approval.offer_id.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "offer_id is required".to_owned()));
     }
-    if let Err(error) = approval.source.validate() {
-        return Err((StatusCode::BAD_REQUEST, error.to_string()));
-    }
-    if !peer.ip().is_loopback() && peer.ip() != approval.source.tailscale_ip {
+    if !peer.ip().is_loopback() && peer.ip() != approval.source.tailscale_ip() {
         return Err((
             StatusCode::FORBIDDEN,
             format!(
                 "handoff approval source {} does not match claimed Tailscale address {}",
                 peer.ip(),
-                approval.source.tailscale_ip
+                approval.source.tailscale_ip()
             ),
         ));
     }
@@ -230,19 +219,16 @@ pub async fn activate(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(activation): Json<HandoffActivationRequest>,
 ) -> Result<Json<HandoffActivationResponse>, (StatusCode, String)> {
-    if activation.node_id.trim().is_empty() || activation.offer_id.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "node_id and offer_id are required".to_owned(),
-        ));
+    if activation.offer_id.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "offer_id is required".to_owned()));
     }
-    if !peer.ip().is_loopback() && peer.ip() != activation.tailscale_ip {
+    if !peer.ip().is_loopback() && peer.ip() != activation.tailscale_ip.ip_addr() {
         return Err((
             StatusCode::FORBIDDEN,
             format!(
                 "handoff activation source {} does not match claimed Tailscale address {}",
                 peer.ip(),
-                activation.tailscale_ip
+                activation.tailscale_ip.ip_addr()
             ),
         ));
     }
@@ -277,13 +263,13 @@ impl Controller {
         if sources.is_empty() {
             return Err(ControllerError::HandoffNotNeeded);
         }
-        registration.installed_generation = None;
+        registration.set_installed_generation(None);
 
         let mut superseded = Vec::new();
         {
             let handoffs = self.handoffs.read().await;
             for handoff in handoffs.values() {
-                if !handoff_target_matches(handoff, &registration)? {
+                if !handoff_target_matches(handoff, &registration) {
                     continue;
                 }
                 if handoff.sources == sources || handoff.ready() {
@@ -325,7 +311,7 @@ impl Controller {
             .insert(id.clone(), handoff.clone());
         info!(
             offer_id = %id,
-            target_node_id = %handoff.target.node_id,
+            target_node_id = %handoff.target.node_id(),
             sources = handoff.sources.len(),
             names = handoff.moved_hostnames().len(),
             "created hostname handoff offer"
@@ -354,40 +340,40 @@ impl Controller {
         }
         self.reject_pending_mutations(&handoff.target).await?;
         self.validate_registration_scope(&approval.source).await?;
-        let source_id = &approval.source.node_id;
+        let source_id = approval.source.node_id();
         let names = handoff
             .sources
             .get(source_id)
-            .ok_or_else(|| ControllerError::HandoffApprovalNotSource(source_id.clone()))?;
+            .ok_or_else(|| ControllerError::HandoffApprovalNotSource(source_id.to_owned()))?;
         let source = self
             .nodes
             .read()
             .await
             .get(source_id)
             .cloned()
-            .ok_or_else(|| ControllerError::HandoffApprovalNotSource(source_id.clone()))?;
-        if source.registration.tailscale_ip != approval.source.tailscale_ip {
+            .ok_or_else(|| ControllerError::HandoffApprovalNotSource(source_id.to_owned()))?;
+        if source.registration.tailscale_ip() != approval.source.tailscale_ip() {
             return Err(ControllerError::HandoffApprovalAddressMismatch {
-                node_id: source_id.clone(),
-                expected: source.registration.tailscale_ip,
-                actual: approval.source.tailscale_ip,
+                node_id: source_id.to_owned(),
+                expected: source.registration.tailscale_ip(),
+                actual: approval.source.tailscale_ip(),
             });
         }
         for name in names {
-            if !source.owns_hostname(name) || !approval.source.hostnames.contains(name) {
+            if !source.owns_hostname(name) || !approval.source.hostnames().contains(name) {
                 return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
             }
         }
         if let Some(name) = approval
             .source
-            .hostnames
+            .hostnames()
             .iter()
-            .filter(|name| handoff.target.hostnames.contains(name))
+            .filter(|name| handoff.target.hostnames().contains(name))
             .find(|name| !names.contains(name))
         {
             return Err(ControllerError::HandoffReserved {
                 name: name.clone(),
-                node_id: handoff.target.node_id.clone(),
+                node_id: handoff.target.node_id().to_owned(),
             });
         }
 
@@ -433,7 +419,7 @@ impl Controller {
         {
             let handoffs = self.handoffs.read().await;
             for handoff in handoffs.values() {
-                if handoff_target_matches(handoff, registration)? {
+                if handoff_target_matches(handoff, registration) {
                     matching = Some(handoff.clone());
                     break;
                 }
@@ -462,7 +448,7 @@ impl Controller {
 
         if matches!(handoff.phase, HandoffPhase::Approved) {
             self.validate_handoff_sources(&handoff).await?;
-            let previous = self.nodes.read().await.get(&registration.node_id).cloned();
+            let previous = self.nodes.read().await.get(registration.node_id()).cloned();
             let (certificate, renewal) = self
                 .certificate_for_registration(registration, previous.as_ref())
                 .await?;
@@ -511,12 +497,12 @@ impl Controller {
                 activation.offer_id.clone(),
             ));
         }
-        if handoff.target.node_id != activation.node_id
-            || handoff.target.tailscale_ip != activation.tailscale_ip
+        if handoff.target.node_id() != activation.node_id.as_str()
+            || handoff.target.tailscale_ip() != activation.tailscale_ip.ip_addr()
         {
             return Err(ControllerError::HandoffActivationTargetMismatch {
                 offer_id: handoff.id,
-                node_id: activation.node_id.clone(),
+                node_id: activation.node_id.as_str().to_owned(),
             });
         }
         let prepared = handoff
@@ -543,7 +529,7 @@ impl Controller {
                 .insert(handoff.id.clone(), handoff.clone());
         }
         let mut registration = handoff.target.clone();
-        registration.installed_generation = Some(activation.generation);
+        registration.set_installed_generation(Some(activation.generation));
         self.commit_handoff(&handoff, &registration).await?;
         Ok(HandoffActivationResponse {
             offer_id: activation.offer_id.clone(),
@@ -567,7 +553,7 @@ impl Controller {
     pub(super) async fn has_ready_handoff_target(&self, node_id: &str) -> bool {
         let now = unix_now();
         self.handoffs.read().await.values().any(|handoff| {
-            handoff.target.node_id == node_id && handoff.ready() && !handoff.expired(now)
+            handoff.target.node_id() == node_id && handoff.ready() && !handoff.expired(now)
         })
     }
 
@@ -582,14 +568,14 @@ impl Controller {
         let handoffs = self.handoffs.read().await;
         let now = unix_now();
         for handoff in handoffs.values() {
-            if handoff.expired(now) || !handoff.approved_by(&registration.node_id) {
+            if handoff.expired(now) || !handoff.approved_by(registration.node_id()) {
                 continue;
             }
-            let Some(names) = handoff.sources.get(&registration.node_id) else {
+            let Some(names) = handoff.sources.get(registration.node_id()) else {
                 continue;
             };
             for name in names {
-                if previous.owns_hostname(name) && !registration.hostnames.contains(name) {
+                if previous.owns_hostname(name) && !registration.hostnames().contains(name) {
                     return Err(ControllerError::HandoffSourceMustKeepServing {
                         offer_id: handoff.id.clone(),
                         name: name.clone(),
@@ -608,10 +594,10 @@ impl Controller {
         let nodes = self.nodes.read().await;
         let mut conflicts = BTreeMap::<String, Vec<String>>::new();
         for (node_id, node) in nodes.iter() {
-            if node_id == &registration.node_id {
+            if node_id.as_str() == registration.node_id() {
                 continue;
             }
-            for name in &registration.hostnames {
+            for name in registration.hostnames() {
                 if node.owns_hostname(name) {
                     conflicts
                         .entry(node_id.clone())
@@ -633,34 +619,34 @@ impl Controller {
         for handoff in handoffs.values() {
             if handoff.expired(now)
                 || !handoff.ready()
-                || handoff.target.node_id == registration.node_id
+                || handoff.target.node_id() == registration.node_id()
             {
                 continue;
             }
             if handoff
                 .sources
-                .get(&registration.node_id)
+                .get(registration.node_id())
                 .is_some_and(|names| {
                     names
                         .iter()
-                        .all(|name| registration.hostnames.contains(name))
+                        .all(|name| registration.hostnames().contains(name))
                         && registration
-                            .hostnames
+                            .hostnames()
                             .iter()
-                            .filter(|name| handoff.target.hostnames.contains(name))
+                            .filter(|name| handoff.target.hostnames().contains(name))
                             .all(|name| names.contains(name))
                 })
             {
                 continue;
             }
             if let Some(name) = registration
-                .hostnames
+                .hostnames()
                 .iter()
-                .find(|name| handoff.target.hostnames.contains(name))
+                .find(|name| handoff.target.hostnames().contains(name))
             {
                 return Err(ControllerError::HandoffReserved {
                     name: name.clone(),
-                    node_id: handoff.target.node_id.clone(),
+                    node_id: handoff.target.node_id().to_owned(),
                 });
             }
         }
@@ -673,10 +659,10 @@ impl Controller {
         handoff: &StoredHandoff,
     ) -> Result<(), ControllerError> {
         let nodes = self.nodes.read().await;
-        let target = nodes.get(&handoff.target.node_id);
-        for name in &handoff.target.hostnames {
+        let target = nodes.get(handoff.target.node_id());
+        for name in handoff.target.hostnames() {
             for (node_id, node) in nodes.iter() {
-                if node_id == &handoff.target.node_id || !node.owns_hostname(name) {
+                if node_id.as_str() == handoff.target.node_id() || !node.owns_hostname(name) {
                     continue;
                 }
                 if !handoff
@@ -691,7 +677,7 @@ impl Controller {
         for (source_id, names) in &handoff.sources {
             let source = nodes
                 .get(source_id)
-                .ok_or_else(|| ControllerError::HandoffOwnershipChanged(source_id.clone()))?;
+                .ok_or_else(|| ControllerError::HandoffOwnershipChanged(source_id.to_owned()))?;
             for name in names {
                 let target_already_owns = target.is_some_and(|target| target.owns_hostname(name));
                 if !(source.owns_hostname(name)
@@ -713,12 +699,12 @@ impl Controller {
         let now = unix_now();
         if handoffs.values().any(|existing| {
             existing.id != candidate.id
-                && existing.target.node_id == candidate.target.node_id
+                && existing.target.node_id() == candidate.target.node_id()
                 && existing.ready()
                 && !existing.expired(now)
         }) {
             return Err(ControllerError::HandoffTargetBusy(
-                candidate.target.node_id.clone(),
+                candidate.target.node_id().to_owned(),
             ));
         }
         if let Some((name, node_id)) = conflicting_ready_handoff(&handoffs, candidate, now) {
@@ -748,7 +734,7 @@ impl Controller {
                 .prepared()
                 .ok_or_else(|| ControllerError::HandoffNotPrepared(handoff.id.clone()))?;
             let mut registration = handoff.target.clone();
-            registration.installed_generation = Some(prepared.certificate.generation);
+            registration.set_installed_generation(Some(prepared.certificate.generation));
             self.commit_handoff(&handoff, &registration).await?;
         }
         Ok(())
@@ -768,18 +754,17 @@ impl Controller {
             let current = self.nodes.read().await;
             let mut source_updates = Vec::with_capacity(handoff.sources.len());
             for (source_id, names) in &handoff.sources {
-                let mut source = current
-                    .get(source_id)
-                    .cloned()
-                    .ok_or_else(|| ControllerError::HandoffOwnershipChanged(source_id.clone()))?;
+                let mut source = current.get(source_id).cloned().ok_or_else(|| {
+                    ControllerError::HandoffOwnershipChanged(source_id.to_owned())
+                })?;
                 for name in names {
-                    if source.registration.hostnames.contains(name) {
+                    if source.registration.hostnames().contains(name) {
                         source.released_hostnames.insert(name.clone());
                     } else if !source.released_hostnames.contains(name) {
                         return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
                     }
                 }
-                source_updates.push((source_id.clone(), source));
+                source_updates.push((source_id.to_owned(), source));
             }
             drop(current);
             source_updates
@@ -797,13 +782,13 @@ impl Controller {
         }
         {
             let mut nodes = self.nodes.write().await;
-            nodes.insert(registration.node_id.clone(), target.clone());
+            nodes.insert(registration.node_id().to_owned(), target.clone());
             for (source_id, source) in source_updates {
                 nodes.insert(source_id, source);
             }
         }
         self.telemetry.node_state(
-            &registration.node_id,
+            registration.node_id(),
             target.certificate.generation,
             target.renewal.as_ref().map(|schedule| schedule.renew_after),
             target
@@ -812,16 +797,16 @@ impl Controller {
                 .and_then(|schedule| schedule.ari_check_after),
         );
 
-        for name in &registration.hostnames {
+        for name in registration.hostnames() {
             self.cloudflare
-                .ensure_a(name, registration.tailscale_ip)
+                .ensure_a(name, registration.tailscale_ip())
                 .await?;
         }
         self.delete_handoff(&handoff.id).await?;
         self.handoffs.write().await.remove(&handoff.id);
         info!(
             offer_id = %handoff.id,
-            target_node_id = %registration.node_id,
+            target_node_id = %registration.node_id(),
             names = handoff.moved_hostnames().len(),
             "committed hostname handoff"
         );
@@ -879,7 +864,7 @@ fn conflicting_ready_handoff(
 ) -> Option<(String, String)> {
     let candidate_names = candidate
         .target
-        .hostnames
+        .hostnames()
         .iter()
         .cloned()
         .collect::<BTreeSet<_>>();
@@ -889,26 +874,24 @@ fn conflicting_ready_handoff(
         }
         existing
             .target
-            .hostnames
+            .hostnames()
             .iter()
             .find(|name| candidate_names.contains(*name))
             .cloned()
-            .map(|name| (name, existing.target.node_id.clone()))
+            .map(|name| (name, existing.target.node_id().to_owned()))
     })
 }
 
-fn handoff_target_matches(
-    handoff: &StoredHandoff,
-    registration: &NodeRegistration,
-) -> Result<bool, IdentityError> {
-    Ok(handoff.target.node_id == registration.node_id
-        && handoff.target.tailscale_ip == registration.tailscale_ip
-        && handoff.target.hostnames == registration.hostnames
-        && same_csr_public_key(&handoff.target.csr_pem, &registration.csr_pem)?)
+fn handoff_target_matches(handoff: &StoredHandoff, registration: &NodeRegistration) -> bool {
+    handoff.target.node_id() == registration.node_id()
+        && handoff.target.tailscale_ip() == registration.tailscale_ip()
+        && handoff.target.hostnames() == registration.hostnames()
+        && handoff.target.same_key(registration)
 }
 
 #[cfg(test)]
 mod tests {
+    use certifex_core::Generation;
     use std::{collections::BTreeMap, net::IpAddr};
 
     use certifex_core::NodeIdentity;
@@ -919,18 +902,19 @@ mod tests {
         identity: &NodeIdentity,
         node_id: &str,
         names: &[&str],
-    ) -> Result<NodeRegistration, IdentityError> {
+    ) -> Result<NodeRegistration, Box<dyn std::error::Error>> {
         let hostnames = names
             .iter()
             .map(|name| (*name).to_owned())
             .collect::<Vec<_>>();
-        Ok(NodeRegistration {
-            node_id: node_id.to_owned(),
-            tailscale_ip: IpAddr::from([100, 64, 0, 9]),
-            csr_pem: identity.csr_pem(&hostnames)?,
+        let csr_pem = identity.csr_pem(&hostnames)?;
+        Ok(NodeRegistration::new(
+            node_id.to_owned(),
+            IpAddr::from([100, 64, 0, 9]),
             hostnames,
-            installed_generation: None,
-        })
+            csr_pem,
+            None,
+        )?)
     }
 
     #[test]
@@ -948,15 +932,15 @@ mod tests {
             updated_at: 1,
         };
 
-        assert!(handoff_target_matches(&handoff, &target)?);
+        assert!(handoff_target_matches(&handoff, &target));
         assert!(!handoff_target_matches(
             &handoff,
             &registration(&other, "new", &["svc.example.com"])?
-        )?);
+        ));
         assert!(!handoff_target_matches(
             &handoff,
             &registration(&identity, "new", &["other.example.com"])?
-        )?);
+        ));
         Ok(())
     }
 
@@ -993,7 +977,7 @@ mod tests {
             target: registration(
                 &identity_a,
                 "new-a",
-                &["moved-a.example.com", "free.example.com"],
+                &["free.example.com", "moved-a.example.com"],
             )?,
             sources: BTreeMap::from([("old-a".to_owned(), vec!["moved-a.example.com".to_owned()])]),
             phase: HandoffPhase::Approved,
@@ -1004,7 +988,7 @@ mod tests {
             target: registration(
                 &identity_b,
                 "new-b",
-                &["moved-b.example.com", "free.example.com"],
+                &["free.example.com", "moved-b.example.com"],
             )?,
             sources: BTreeMap::from([("old-b".to_owned(), vec!["moved-b.example.com".to_owned()])]),
             phase: HandoffPhase::Approved,
@@ -1054,7 +1038,7 @@ mod tests {
             bundle: PreparedHandoff {
                 certificate: certifex_core::CertificateBundle {
                     generation: Generation::MIN,
-                    hostnames: handoff.target.hostnames.clone(),
+                    hostnames: handoff.target.hostnames().to_vec(),
                     certificate_chain_pem: "certificate".to_owned(),
                 },
                 renewal: None,

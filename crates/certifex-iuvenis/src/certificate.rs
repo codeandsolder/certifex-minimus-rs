@@ -1,4 +1,3 @@
-use certifex_core::Generation;
 use certifex_core::{CertificateBundle, NodeIdentity};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use thiserror::Error;
@@ -123,6 +122,7 @@ fn exact_dns_names<'a>(names: &[GeneralName<'a>]) -> Result<Vec<&'a str>, Certif
 
 #[cfg(test)]
 mod tests {
+    use certifex_core::Generation;
     use rcgen::{CertificateParams, KeyPair};
 
     use super::*;
