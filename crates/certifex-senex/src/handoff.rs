@@ -163,62 +163,74 @@ pub async fn load_handoffs(
     Ok(result)
 }
 
-pub async fn offer(
+// A single admission boundary covers all handoff commands. Commands only
+// provide their identity, optional offer ID and the typed controller operation.
+pub(super) trait HandoffCommand: serde::de::DeserializeOwned + Send + 'static {
+    type Response: Serialize + Send + 'static;
+
+    fn claimed_ip(&self) -> std::net::IpAddr;
+    fn offer_id(&self) -> Option<&str>;
+    fn execute(
+        self,
+        controller: &Controller,
+    ) -> impl std::future::Future<Output = Result<Self::Response, ControllerError>> + Send;
+}
+
+impl HandoffCommand for NodeRegistration {
+    type Response = HandoffOfferResponse;
+    fn claimed_ip(&self) -> std::net::IpAddr {
+        self.tailscale_ip()
+    }
+    fn offer_id(&self) -> Option<&str> {
+        None
+    }
+    async fn execute(self, controller: &Controller) -> Result<Self::Response, ControllerError> {
+        controller.offer_handoff(self).await
+    }
+}
+
+impl HandoffCommand for HandoffApproval {
+    type Response = HandoffApprovalResponse;
+    fn claimed_ip(&self) -> std::net::IpAddr {
+        self.source.tailscale_ip()
+    }
+    fn offer_id(&self) -> Option<&str> {
+        Some(&self.offer_id)
+    }
+    async fn execute(self, controller: &Controller) -> Result<Self::Response, ControllerError> {
+        controller.approve_handoff(&self).await
+    }
+}
+
+impl HandoffCommand for HandoffActivationRequest {
+    type Response = HandoffActivationResponse;
+    fn claimed_ip(&self) -> std::net::IpAddr {
+        self.tailscale_ip.ip_addr()
+    }
+    fn offer_id(&self) -> Option<&str> {
+        Some(&self.offer_id)
+    }
+    async fn execute(self, controller: &Controller) -> Result<Self::Response, ControllerError> {
+        controller.activate_handoff(&self).await
+    }
+}
+
+pub(super) async fn handle<C: HandoffCommand>(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(registration): Json<NodeRegistration>,
-) -> Result<Json<HandoffOfferResponse>, (StatusCode, String)> {
-    check_peer(peer.ip(), registration.tailscale_ip())?;
-    let controller = Arc::clone(&state.controller);
-    finish_handoff(&state.controller, async move {
-        controller.offer_handoff(registration).await
-    })
-    .await
-}
-
-pub async fn approve(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(approval): Json<HandoffApproval>,
-) -> Result<Json<HandoffApprovalResponse>, (StatusCode, String)> {
-    check_offer_id(&approval.offer_id)?;
-    check_peer(peer.ip(), approval.source.tailscale_ip())?;
-    let controller = Arc::clone(&state.controller);
-    finish_handoff(&state.controller, async move {
-        controller.approve_handoff(&approval).await
-    })
-    .await
-}
-
-pub async fn activate(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Json(activation): Json<HandoffActivationRequest>,
-) -> Result<Json<HandoffActivationResponse>, (StatusCode, String)> {
-    check_offer_id(&activation.offer_id)?;
-    check_peer(peer.ip(), activation.tailscale_ip.ip_addr())?;
-    let controller = Arc::clone(&state.controller);
-    finish_handoff(&state.controller, async move {
-        controller.activate_handoff(&activation).await
-    })
-    .await
-}
-
-async fn finish_handoff<T: Send + 'static>(
-    controller: &Controller,
-    operation: impl std::future::Future<Output = Result<T, ControllerError>> + Send + 'static,
-) -> Result<Json<T>, (StatusCode, String)> {
-    complete_mutation(&controller.reconcile, operation)
-        .await
-        .map(Json)
-        .map_err(|error| controller_status(&error))
-}
-
-fn check_offer_id(id: &str) -> Result<(), (StatusCode, String)> {
-    if id.trim().is_empty() {
+    Json(command): Json<C>,
+) -> Result<Json<C::Response>, (StatusCode, String)> {
+    if command.offer_id().is_some_and(|id| id.trim().is_empty()) {
         return Err((StatusCode::BAD_REQUEST, "offer_id is required".to_owned()));
     }
-    Ok(())
+    check_peer(peer.ip(), command.claimed_ip())?;
+    let controller = Arc::clone(&state.controller);
+    complete_mutation(&state.controller.reconcile, async move {
+        command.execute(&controller).await
+    })
+    .await
+    .map(Json)
+    .map_err(|error| controller_status(&error))
 }
 
 fn check_peer(

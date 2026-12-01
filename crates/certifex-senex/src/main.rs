@@ -304,15 +304,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route(
             "/v1/handoff/offer",
-            post(handoff::offer).layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
+            post(handoff::handle::<NodeRegistration>)
+                .layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
         )
         .route(
             "/v1/handoff/approve",
-            post(handoff::approve).layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
+            post(handoff::handle::<certifex_core::HandoffApproval>)
+                .layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
         )
         .route(
             "/v1/handoff/activate",
-            post(handoff::activate).layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
+            post(handoff::handle::<certifex_core::HandoffActivationRequest>)
+                .layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
         )
         .with_state(AppState {
             controller: controller.clone(),
