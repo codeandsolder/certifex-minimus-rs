@@ -43,10 +43,17 @@ pub struct StoredHandoff {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum HandoffPhase {
-    AwaitingApprovals { approvals: BTreeSet<String> },
+    AwaitingApprovals {
+        approvals: BTreeSet<String>,
+    },
     Approved,
-    Prepared { bundle: PreparedHandoff },
-    Committing { bundle: PreparedHandoff },
+    Prepared {
+        bundle: PreparedHandoff,
+    },
+    Committing {
+        bundle: PreparedHandoff,
+        remove_names: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,7 +85,9 @@ impl StoredHandoff {
 
     const fn prepared(&self) -> Option<&PreparedHandoff> {
         match &self.phase {
-            HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle } => Some(bundle),
+            HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle, .. } => {
+                Some(bundle)
+            }
             HandoffPhase::AwaitingApprovals { .. } | HandoffPhase::Approved => None,
         }
     }
@@ -104,6 +113,14 @@ impl StoredHandoff {
         }) {
             return false;
         }
+        if let HandoffPhase::Committing { remove_names, .. } = &self.phase
+            && (remove_names
+                .iter()
+                .any(|name| self.target.hostnames().contains(name))
+                || certifex_core::HostnameSet::try_from(remove_names.clone()).is_err())
+        {
+            return false;
+        }
         match &self.phase {
             HandoffPhase::AwaitingApprovals { approvals } => {
                 approvals.len() < self.sources.len()
@@ -112,7 +129,7 @@ impl StoredHandoff {
                         .all(|source| self.sources.contains_key(source))
             }
             HandoffPhase::Approved => true,
-            HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle } => {
+            HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle, .. } => {
                 bundle.certificate.hostnames == self.target.hostnames()
             }
         }
@@ -394,8 +411,31 @@ impl Controller {
             });
         }
 
+        // An already reserved destination may still approve another handoff,
+        // but cannot promise to serve names it is about to relinquish.
+        {
+            let handoffs = self.handoffs.read().await;
+            if handoffs.values().any(|pending| {
+                pending.ready()
+                    && !pending.expired(unix_now())
+                    && pending.target.node_id() == source_id
+                    && names
+                        .iter()
+                        .any(|name| !pending.target.hostnames().contains(name))
+            }) {
+                return Err(ControllerError::HandoffTargetBusy(source_id.to_owned()));
+            }
+        }
         handoff.approve(source_id);
         if handoff.ready() {
+            let previous = self
+                .nodes
+                .read()
+                .await
+                .get(handoff.target.node_id())
+                .cloned();
+            self.guard_source_relinquish(&handoff.target, previous.as_ref())
+                .await?;
             let current_sources = self.active_conflicts(&handoff.target).await;
             if current_sources != handoff.sources {
                 return Err(ControllerError::HandoffSourcesChanged(handoff.id));
@@ -537,8 +577,23 @@ impl Controller {
 
         let mut handoff = handoff;
         if let HandoffPhase::Prepared { bundle } = &handoff.phase {
+            let previous = self
+                .nodes
+                .read()
+                .await
+                .get(handoff.target.node_id())
+                .cloned();
+            self.guard_source_relinquish(&handoff.target, previous.as_ref())
+                .await?;
+            // Once the target node snapshot is replaced, the old owned names
+            // cannot be reconstructed. Record the complete removal set before
+            // any node or DNS effect, and replay it unchanged.
+            let remove_names = previous
+                .as_ref()
+                .map_or_else(Vec::new, |node| node.dropped_owned_names(&handoff.target));
             handoff.phase = HandoffPhase::Committing {
                 bundle: bundle.clone(),
+                remove_names,
             };
             handoff.updated_at = unix_now();
             self.persist_handoff(&handoff).await?;
@@ -547,9 +602,7 @@ impl Controller {
                 .await
                 .insert(handoff.id.clone(), handoff.clone());
         }
-        let mut registration = handoff.target.clone();
-        registration.set_installed_generation(Some(activation.generation));
-        self.commit_handoff(&handoff, &registration).await?;
+        self.commit_handoff(&handoff).await?;
         Ok(HandoffActivationResponse {
             offer_id: activation.offer_id.clone(),
         })
@@ -678,36 +731,9 @@ impl Controller {
         handoff: &StoredHandoff,
     ) -> Result<(), ControllerError> {
         let nodes = self.nodes.read().await;
-        let target = nodes.get(handoff.target.node_id());
-        for name in handoff.target.hostnames() {
-            for (node_id, node) in nodes.iter() {
-                if node_id.as_str() == handoff.target.node_id() || !node.owns_hostname(name) {
-                    continue;
-                }
-                if !handoff
-                    .sources
-                    .get(node_id)
-                    .is_some_and(|names| names.contains(name))
-                {
-                    return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
-                }
-            }
-        }
-        for (source_id, names) in &handoff.sources {
-            let source = nodes
-                .get(source_id)
-                .ok_or_else(|| ControllerError::HandoffOwnershipChanged(source_id.to_owned()))?;
-            for name in names {
-                let target_already_owns = target.is_some_and(|target| target.owns_hostname(name));
-                if !(source.owns_hostname(name)
-                    || source.released_hostnames.contains(name) && target_already_owns)
-                {
-                    return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
-                }
-            }
-        }
+        let result = validate_sources(handoff, &nodes);
         drop(nodes);
-        Ok(())
+        result
     }
 
     async fn ensure_handoff_reservation_available(
@@ -749,86 +775,21 @@ impl Controller {
             .cloned()
             .collect::<Vec<_>>();
         for handoff in pending {
-            let prepared = handoff
-                .prepared()
-                .ok_or_else(|| ControllerError::HandoffNotPrepared(handoff.id.clone()))?;
-            let mut registration = handoff.target.clone();
-            registration.set_installed_generation(Some(prepared.certificate.generation));
-            self.commit_handoff(&handoff, &registration).await?;
+            self.commit_handoff(&handoff).await?;
         }
         Ok(())
     }
 
-    async fn commit_handoff(
-        &self,
-        handoff: &StoredHandoff,
-        registration: &NodeRegistration,
-    ) -> Result<(), ControllerError> {
-        let prepared = handoff
-            .prepared()
-            .ok_or_else(|| ControllerError::HandoffNotFound(handoff.id.clone()))?;
-        self.validate_handoff_sources(handoff).await?;
-
-        let source_updates = {
-            let current = self.nodes.read().await;
-            let mut source_updates = Vec::with_capacity(handoff.sources.len());
-            for (source_id, names) in &handoff.sources {
-                let mut source = current.get(source_id).cloned().ok_or_else(|| {
-                    ControllerError::HandoffOwnershipChanged(source_id.to_owned())
-                })?;
-                for name in names {
-                    if source.registration.hostnames().contains(name) {
-                        source.released_hostnames.insert(name.clone());
-                    } else if !source.released_hostnames.contains(name) {
-                        return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
-                    }
-                }
-                source_updates.push((source_id.to_owned(), source));
-            }
-            drop(current);
-            source_updates
+    async fn commit_handoff(&self, handoff: &StoredHandoff) -> Result<(), ControllerError> {
+        let plan = {
+            let nodes = self.nodes.read().await;
+            let plan = CommitPlan::build(handoff, &nodes)?;
+            drop(nodes);
+            plan
         };
-        let target = StoredNode {
-            registration: registration.clone(),
-            certificate: prepared.certificate.clone(),
-            renewal: prepared.renewal.clone(),
-            released_hostnames: BTreeSet::new(),
-        };
-
-        self.persist_node(&target).await?;
-        for (_, source) in &source_updates {
-            self.persist_node(source).await?;
-        }
-        {
-            let mut nodes = self.nodes.write().await;
-            nodes.insert(registration.node_id().to_owned(), target.clone());
-            for (source_id, source) in source_updates {
-                nodes.insert(source_id, source);
-            }
-        }
-        self.telemetry.node_state(
-            registration.node_id(),
-            target.certificate.generation,
-            target.renewal.as_ref().map(|schedule| schedule.renew_after),
-            target
-                .renewal
-                .as_ref()
-                .and_then(|schedule| schedule.ari_check_after),
-        );
-
-        for name in registration.hostnames() {
-            self.cloudflare
-                .ensure_a(name, registration.tailscale_ip())
-                .await?;
-        }
-        self.delete_handoff(&handoff.id).await?;
-        self.handoffs.write().await.remove(&handoff.id);
-        info!(
-            offer_id = %handoff.id,
-            target_node_id = %registration.node_id(),
-            names = handoff.moved_hostnames().len(),
-            "committed hostname handoff"
-        );
+        execute_commit(self, handoff, plan).await?;
+        info!(offer_id = %handoff.id, target_node_id = %handoff.target.node_id(),
+            names = handoff.moved_hostnames().len(), "committed hostname handoff");
         Ok(())
     }
 
@@ -876,6 +837,174 @@ impl Controller {
     }
 }
 
+fn validate_sources(
+    handoff: &StoredHandoff,
+    nodes: &BTreeMap<String, StoredNode>,
+) -> Result<(), ControllerError> {
+    let target = nodes.get(handoff.target.node_id());
+    for name in handoff.target.hostnames() {
+        for (node_id, node) in nodes {
+            if node_id.as_str() == handoff.target.node_id() || !node.owns_hostname(name) {
+                continue;
+            }
+            if !handoff
+                .sources
+                .get(node_id)
+                .is_some_and(|names| names.contains(name))
+            {
+                return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
+            }
+        }
+    }
+    for (source_id, names) in &handoff.sources {
+        let source = nodes
+            .get(source_id)
+            .ok_or_else(|| ControllerError::HandoffOwnershipChanged(source_id.to_owned()))?;
+        for name in names {
+            let target_already_owns = target.is_some_and(|target| target.owns_hostname(name));
+            if !(source.owns_hostname(name)
+                || source.released_hostnames.contains(name) && target_already_owns)
+            {
+                return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct CommitPlan {
+    target: StoredNode,
+    sources: Vec<StoredNode>,
+}
+
+impl CommitPlan {
+    fn build(
+        handoff: &StoredHandoff,
+        nodes: &BTreeMap<String, StoredNode>,
+    ) -> Result<Self, ControllerError> {
+        let HandoffPhase::Committing { bundle, .. } = &handoff.phase else {
+            return Err(ControllerError::HandoffNotPrepared(handoff.id.clone()));
+        };
+        validate_sources(handoff, nodes)?;
+        let mut sources = Vec::with_capacity(handoff.sources.len());
+        for (source_id, names) in &handoff.sources {
+            let mut source = nodes
+                .get(source_id)
+                .cloned()
+                .ok_or_else(|| ControllerError::HandoffOwnershipChanged(source_id.to_owned()))?;
+            for name in names {
+                if source.registration.hostnames().contains(name) {
+                    source.released_hostnames.insert(name.clone());
+                } else if !source.released_hostnames.contains(name) {
+                    return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
+                }
+            }
+            sources.push(source);
+        }
+        let mut registration = handoff.target.clone();
+        registration.set_installed_generation(Some(bundle.certificate.generation));
+        Ok(Self {
+            target: StoredNode {
+                registration,
+                certificate: bundle.certificate.clone(),
+                renewal: bundle.renewal.clone(),
+                released_hostnames: BTreeSet::new(),
+            },
+            sources,
+        })
+    }
+}
+
+// This effect boundary is shared by production and deterministic crash tests.
+// The committing journal is durable before execution; every operation below
+// must be safe to repeat after either a lost reply or process restart.
+trait CommitIo: Sync {
+    fn write_node(
+        &self,
+        node: &StoredNode,
+    ) -> impl std::future::Future<Output = Result<(), ControllerError>> + Send;
+    fn publish_nodes(
+        &self,
+        plan: CommitPlan,
+    ) -> impl std::future::Future<Output = Result<(), ControllerError>> + Send;
+    fn ensure_a(
+        &self,
+        name: &str,
+        ip: std::net::IpAddr,
+    ) -> impl std::future::Future<Output = Result<(), ControllerError>> + Send;
+    fn delete_a(
+        &self,
+        name: &str,
+    ) -> impl std::future::Future<Output = Result<(), ControllerError>> + Send;
+    fn remove_journal(
+        &self,
+        id: &str,
+    ) -> impl std::future::Future<Output = Result<(), ControllerError>> + Send;
+}
+
+async fn execute_commit(
+    io: &impl CommitIo,
+    handoff: &StoredHandoff,
+    plan: CommitPlan,
+) -> Result<(), ControllerError> {
+    let HandoffPhase::Committing { remove_names, .. } = &handoff.phase else {
+        return Err(ControllerError::HandoffNotPrepared(handoff.id.clone()));
+    };
+    io.write_node(&plan.target).await?;
+    for source in &plan.sources {
+        io.write_node(source).await?;
+    }
+    io.publish_nodes(plan).await?;
+    for name in handoff.target.hostnames() {
+        io.ensure_a(name, handoff.target.tailscale_ip()).await?;
+    }
+    for name in remove_names {
+        io.delete_a(name).await?;
+    }
+    io.remove_journal(&handoff.id).await
+}
+
+impl CommitIo for Controller {
+    async fn write_node(&self, node: &StoredNode) -> Result<(), ControllerError> {
+        self.persist_node(node).await
+    }
+
+    async fn publish_nodes(&self, plan: CommitPlan) -> Result<(), ControllerError> {
+        let target = plan.target;
+        let node_id = target.registration.node_id().to_owned();
+        self.telemetry.node_state(
+            &node_id,
+            target.certificate.generation,
+            target.renewal.as_ref().map(|schedule| schedule.renew_after),
+            target
+                .renewal
+                .as_ref()
+                .and_then(|schedule| schedule.ari_check_after),
+        );
+        let mut nodes = self.nodes.write().await;
+        nodes.insert(node_id, target);
+        for source in plan.sources {
+            nodes.insert(source.registration.node_id().to_owned(), source);
+        }
+        drop(nodes);
+        Ok(())
+    }
+
+    async fn ensure_a(&self, name: &str, ip: std::net::IpAddr) -> Result<(), ControllerError> {
+        Ok(self.cloudflare.ensure_a(name, ip).await?)
+    }
+
+    async fn delete_a(&self, name: &str) -> Result<(), ControllerError> {
+        Ok(self.cloudflare.delete_owned_a(name).await?)
+    }
+
+    async fn remove_journal(&self, id: &str) -> Result<(), ControllerError> {
+        self.delete_handoff(id).await?;
+        self.handoffs.write().await.remove(id);
+        Ok(())
+    }
+}
+
 fn conflicting_ready_handoff(
     handoffs: &BTreeMap<String, StoredHandoff>,
     candidate: &StoredHandoff,
@@ -907,6 +1036,9 @@ fn handoff_target_matches(handoff: &StoredHandoff, registration: &NodeRegistrati
         && handoff.target.hostnames() == registration.hostnames()
         && handoff.target.same_key(registration)
 }
+
+#[cfg(test)]
+mod replay_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1062,6 +1194,7 @@ mod tests {
                 },
                 renewal: None,
             },
+            remove_names: Vec::new(),
         };
         assert!(!handoff.expired(i64::MAX));
         Ok(())
@@ -1096,6 +1229,71 @@ mod tests {
             approvals: BTreeSet::from(["source".to_owned()]),
         };
         assert!(!handoff.validate());
+        Ok(())
+    }
+    #[test]
+    fn committing_handoff_retains_removal_plan_after_target_snapshot_replacement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let identity = NodeIdentity::generate()?;
+        let previous = registration(
+            &identity,
+            "target",
+            &[
+                "drop.example.com",
+                "keep.example.com",
+                "released.example.com",
+            ],
+        )?;
+        let target = registration(
+            &identity,
+            "target",
+            &["keep.example.com", "move.example.com"],
+        )?;
+        let old_node = StoredNode {
+            certificate: certifex_core::CertificateBundle {
+                generation: Generation::MIN,
+                hostnames: previous.hostnames().to_vec(),
+                certificate_chain_pem: "old certificate".to_owned(),
+            },
+            registration: previous,
+            renewal: None,
+            released_hostnames: BTreeSet::from(["released.example.com".to_owned()]),
+        };
+        let remove_names = old_node.dropped_owned_names(&target);
+        assert_eq!(remove_names, ["drop.example.com"]);
+        let prepared = PreparedHandoff {
+            certificate: certifex_core::CertificateBundle {
+                generation: Generation::MIN.saturating_add(1),
+                hostnames: target.hostnames().to_vec(),
+                certificate_chain_pem: "new certificate".to_owned(),
+            },
+            renewal: None,
+        };
+        let handoff = StoredHandoff {
+            id: "offer".to_owned(),
+            target: target.clone(),
+            sources: BTreeMap::from([("source".to_owned(), vec!["move.example.com".to_owned()])]),
+            phase: HandoffPhase::Committing {
+                bundle: prepared.clone(),
+                remove_names,
+            },
+            updated_at: 1,
+        };
+        let persisted = serde_json::to_vec(&handoff)?;
+        let replaced = StoredNode {
+            registration: target,
+            certificate: prepared.certificate,
+            renewal: None,
+            released_hostnames: BTreeSet::new(),
+        };
+        // Restart after the new target snapshot was published: recomputation
+        // has lost the old ownership, while the journal still has the plan.
+        assert!(replaced.dropped_owned_names(&handoff.target).is_empty());
+        let restored: StoredHandoff = serde_json::from_slice(&persisted)?;
+        assert!(restored.validate());
+        assert!(
+            matches!(restored.phase, HandoffPhase::Committing { remove_names, .. } if remove_names == ["drop.example.com"])
+        );
         Ok(())
     }
 }

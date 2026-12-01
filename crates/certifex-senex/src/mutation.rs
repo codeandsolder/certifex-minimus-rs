@@ -59,17 +59,8 @@ impl PendingMutation {
         previous: Option<&StoredNode>,
         reused: Option<(CertificateBundle, Option<RenewalSchedule>)>,
     ) -> Result<Self, ControllerError> {
-        let remove_names = previous
-            .into_iter()
-            .flat_map(|node| {
-                node.registration
-                    .hostnames()
-                    .iter()
-                    .filter(|name| node.owns_hostname(name))
-            })
-            .filter(|name| !registration.hostnames().contains(name))
-            .cloned()
-            .collect();
+        let remove_names =
+            previous.map_or_else(Vec::new, |node| node.dropped_owned_names(&registration));
         let phase = if let Some((certificate, renewal)) = reused {
             Phase::Prepared {
                 certificate,
