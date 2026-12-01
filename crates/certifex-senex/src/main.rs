@@ -128,6 +128,15 @@ impl StoredNode {
             .any(|candidate| candidate == name)
             && !self.released_hostnames.contains(name)
     }
+
+    fn dropped_owned_names(&self, desired: &NodeRegistration) -> Vec<String> {
+        self.registration
+            .hostnames()
+            .iter()
+            .filter(|name| self.owns_hostname(name) && !desired.hostnames().contains(name))
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Debug, Error)]
