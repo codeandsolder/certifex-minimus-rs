@@ -43,10 +43,17 @@ pub struct StoredHandoff {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum HandoffPhase {
-    AwaitingApprovals { approvals: BTreeSet<String> },
+    AwaitingApprovals {
+        approvals: BTreeSet<String>,
+    },
     Approved,
-    Prepared { bundle: PreparedHandoff },
-    Committing { bundle: PreparedHandoff },
+    Prepared {
+        bundle: PreparedHandoff,
+    },
+    Committing {
+        bundle: PreparedHandoff,
+        remove_names: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,7 +85,9 @@ impl StoredHandoff {
 
     const fn prepared(&self) -> Option<&PreparedHandoff> {
         match &self.phase {
-            HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle } => Some(bundle),
+            HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle, .. } => {
+                Some(bundle)
+            }
             HandoffPhase::AwaitingApprovals { .. } | HandoffPhase::Approved => None,
         }
     }
@@ -104,6 +113,14 @@ impl StoredHandoff {
         }) {
             return false;
         }
+        if let HandoffPhase::Committing { remove_names, .. } = &self.phase
+            && (remove_names
+                .iter()
+                .any(|name| self.target.hostnames().contains(name))
+                || certifex_core::HostnameSet::try_from(remove_names.clone()).is_err())
+        {
+            return false;
+        }
         match &self.phase {
             HandoffPhase::AwaitingApprovals { approvals } => {
                 approvals.len() < self.sources.len()
@@ -112,7 +129,7 @@ impl StoredHandoff {
                         .all(|source| self.sources.contains_key(source))
             }
             HandoffPhase::Approved => true,
-            HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle } => {
+            HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle, .. } => {
                 bundle.certificate.hostnames == self.target.hostnames()
             }
         }
@@ -394,8 +411,31 @@ impl Controller {
             });
         }
 
+        // An already reserved destination may still approve another handoff,
+        // but cannot promise to serve names it is about to relinquish.
+        {
+            let handoffs = self.handoffs.read().await;
+            if handoffs.values().any(|pending| {
+                pending.ready()
+                    && !pending.expired(unix_now())
+                    && pending.target.node_id() == source_id
+                    && names
+                        .iter()
+                        .any(|name| !pending.target.hostnames().contains(name))
+            }) {
+                return Err(ControllerError::HandoffTargetBusy(source_id.to_owned()));
+            }
+        }
         handoff.approve(source_id);
         if handoff.ready() {
+            let previous = self
+                .nodes
+                .read()
+                .await
+                .get(handoff.target.node_id())
+                .cloned();
+            self.guard_source_relinquish(&handoff.target, previous.as_ref())
+                .await?;
             let current_sources = self.active_conflicts(&handoff.target).await;
             if current_sources != handoff.sources {
                 return Err(ControllerError::HandoffSourcesChanged(handoff.id));
@@ -537,8 +577,23 @@ impl Controller {
 
         let mut handoff = handoff;
         if let HandoffPhase::Prepared { bundle } = &handoff.phase {
+            let previous = self
+                .nodes
+                .read()
+                .await
+                .get(handoff.target.node_id())
+                .cloned();
+            self.guard_source_relinquish(&handoff.target, previous.as_ref())
+                .await?;
+            // Once the target node snapshot is replaced, the old owned names
+            // cannot be reconstructed. Record the complete removal set before
+            // any node or DNS effect, and replay it unchanged.
+            let remove_names = previous
+                .as_ref()
+                .map_or_else(Vec::new, |node| node.dropped_owned_names(&handoff.target));
             handoff.phase = HandoffPhase::Committing {
                 bundle: bundle.clone(),
+                remove_names,
             };
             handoff.updated_at = unix_now();
             self.persist_handoff(&handoff).await?;
@@ -764,9 +819,13 @@ impl Controller {
         handoff: &StoredHandoff,
         registration: &NodeRegistration,
     ) -> Result<(), ControllerError> {
-        let prepared = handoff
-            .prepared()
-            .ok_or_else(|| ControllerError::HandoffNotFound(handoff.id.clone()))?;
+        let HandoffPhase::Committing {
+            bundle: prepared,
+            remove_names,
+        } = &handoff.phase
+        else {
+            return Err(ControllerError::HandoffNotPrepared(handoff.id.clone()));
+        };
         self.validate_handoff_sources(handoff).await?;
 
         let source_updates = {
@@ -820,6 +879,9 @@ impl Controller {
             self.cloudflare
                 .ensure_a(name, registration.tailscale_ip())
                 .await?;
+        }
+        for name in remove_names {
+            self.cloudflare.delete_owned_a(name).await?;
         }
         self.delete_handoff(&handoff.id).await?;
         self.handoffs.write().await.remove(&handoff.id);
@@ -1062,6 +1124,7 @@ mod tests {
                 },
                 renewal: None,
             },
+            remove_names: Vec::new(),
         };
         assert!(!handoff.expired(i64::MAX));
         Ok(())
@@ -1096,6 +1159,71 @@ mod tests {
             approvals: BTreeSet::from(["source".to_owned()]),
         };
         assert!(!handoff.validate());
+        Ok(())
+    }
+    #[test]
+    fn committing_handoff_retains_removal_plan_after_target_snapshot_replacement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let identity = NodeIdentity::generate()?;
+        let previous = registration(
+            &identity,
+            "target",
+            &[
+                "drop.example.com",
+                "keep.example.com",
+                "released.example.com",
+            ],
+        )?;
+        let target = registration(
+            &identity,
+            "target",
+            &["keep.example.com", "move.example.com"],
+        )?;
+        let old_node = StoredNode {
+            certificate: certifex_core::CertificateBundle {
+                generation: Generation::MIN,
+                hostnames: previous.hostnames().to_vec(),
+                certificate_chain_pem: "old certificate".to_owned(),
+            },
+            registration: previous,
+            renewal: None,
+            released_hostnames: BTreeSet::from(["released.example.com".to_owned()]),
+        };
+        let remove_names = old_node.dropped_owned_names(&target);
+        assert_eq!(remove_names, ["drop.example.com"]);
+        let prepared = PreparedHandoff {
+            certificate: certifex_core::CertificateBundle {
+                generation: Generation::MIN.saturating_add(1),
+                hostnames: target.hostnames().to_vec(),
+                certificate_chain_pem: "new certificate".to_owned(),
+            },
+            renewal: None,
+        };
+        let handoff = StoredHandoff {
+            id: "offer".to_owned(),
+            target: target.clone(),
+            sources: BTreeMap::from([("source".to_owned(), vec!["move.example.com".to_owned()])]),
+            phase: HandoffPhase::Committing {
+                bundle: prepared.clone(),
+                remove_names,
+            },
+            updated_at: 1,
+        };
+        let persisted = serde_json::to_vec(&handoff)?;
+        let replaced = StoredNode {
+            registration: target,
+            certificate: prepared.certificate,
+            renewal: None,
+            released_hostnames: BTreeSet::new(),
+        };
+        // Restart after the new target snapshot was published: recomputation
+        // has lost the old ownership, while the journal still has the plan.
+        assert!(replaced.dropped_owned_names(&handoff.target).is_empty());
+        let restored: StoredHandoff = serde_json::from_slice(&persisted)?;
+        assert!(restored.validate());
+        assert!(
+            matches!(restored.phase, HandoffPhase::Committing { remove_names, .. } if remove_names == ["drop.example.com"])
+        );
         Ok(())
     }
 }
