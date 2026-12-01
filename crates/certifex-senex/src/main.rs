@@ -29,7 +29,7 @@ use certifex_core::{
 };
 use clap::Parser;
 use cloudflare::{Cloudflare, CloudflareError};
-use mutation::PendingMutation;
+use mutation::{PendingMutation, RegistrationAdmission};
 use serde::{Deserialize, Serialize};
 use telemetry::Telemetry;
 use thiserror::Error;
@@ -341,9 +341,19 @@ async fn renewal_loop(controller: Arc<Controller>, cadence: Duration) {
     let mut ticker = interval(cadence);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ticker.tick().await;
+    let mut recovery = interval(mutation::RECOVERY_CADENCE);
+    recovery.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    recovery.tick().await;
     loop {
-        ticker.tick().await;
-        controller.maintain_renewals().await;
+        tokio::select! {
+            _ = ticker.tick() => controller.maintain_renewals().await,
+            _ = recovery.tick() => {
+                let _serial = controller.reconcile.lock().await;
+                if let Err(error) = controller.recover_before_mutation().await {
+                    warn!(%error, "durable mutation recovery failed");
+                }
+            }
+        }
     }
 }
 
@@ -518,10 +528,20 @@ impl Controller {
     ) -> Result<RegistrationResponse, ControllerError> {
         self.recover_before_mutation().await?;
         self.validate_registration_scope(&registration).await?;
-        if let Some(response) = self.pending_registration_response(&registration).await? {
-            return Ok(response);
-        }
-        if let Some(response) = self.reconcile_handoff(&registration).await? {
+        let old = self.nodes.read().await.get(&registration.node_id).cloned();
+        let superseded = match self
+            .admit_pending_registration(&registration, old.as_ref())
+            .await?
+        {
+            RegistrationAdmission::Proceed => None,
+            RegistrationAdmission::Serve(response) => return Ok(response),
+            RegistrationAdmission::Supersede(registration) => Some(registration),
+        };
+        // A superseding ordinary registration must not simultaneously
+        // prepare a handoff while its old journal still reserves names.
+        if superseded.is_none()
+            && let Some(response) = self.reconcile_handoff(&registration).await?
+        {
             return Ok(response);
         }
         if self.has_ready_handoff_target(&registration.node_id).await {
@@ -530,12 +550,13 @@ impl Controller {
             ));
         }
         self.reject_hostname_conflicts(&registration).await?;
-
-        let old = self.nodes.read().await.get(&registration.node_id).cloned();
         self.guard_source_relinquish(&registration, old.as_ref())
             .await?;
         let reused = if registration.hostnames.is_empty() {
             let Some(previous) = &old else {
+                if let Some(abandoned) = &superseded {
+                    self.abandon_unpublished(abandoned).await?;
+                }
                 return Ok(RegistrationResponse {
                     certificate: None,
                     handoff_activation: None,
@@ -554,6 +575,11 @@ impl Controller {
         let installed_generation = registration.installed_generation;
         let deregistering = registration.hostnames.is_empty();
         let mutation = PendingMutation::registration(registration, old.as_ref(), reused)?;
+        if let Some(abandoned) = &superseded {
+            self.issuer.cleanup_challenges(abandoned).await;
+        }
+        // Atomic replacement of the journal retains the old reservation until
+        // the new intent is durable. No A records were touched by the old one.
         self.run_mutation(mutation).await?;
         let nodes = self.nodes.read().await;
         let stored = nodes

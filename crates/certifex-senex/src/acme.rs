@@ -93,7 +93,7 @@ pub enum AcmeError {
 }
 
 impl AcmeError {
-    pub(super) fn order_unusable(&self) -> bool {
+    pub(super) const fn order_unusable(&self) -> bool {
         matches!(
             self,
             Self::OrderNotReady(OrderStatus::Invalid) | Self::OrderGone(_)
