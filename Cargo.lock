@@ -201,7 +201,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -222,7 +222,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?rev=b3fff76884844d084ecd9e606abb9eb433234416#b3fff76884844d084ecd9e606abb9eb433234416"
+source = "git+https://github.com/codeandsolder/btls-fast.git?rev=8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e#8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e"
 dependencies = [
  "bitflags",
  "btls-sys",
@@ -234,7 +234,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?rev=b3fff76884844d084ecd9e606abb9eb433234416#b3fff76884844d084ecd9e606abb9eb433234416"
+source = "git+https://github.com/codeandsolder/btls-fast.git?rev=8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e#8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e"
 dependencies = [
  "bindgen",
  "cmake",
@@ -1021,7 +1021,7 @@ dependencies = [
 [[package]]
 name = "lurkmoar"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=fff1f16da2625751b2ae8a7cc2ac8491a8127d7e#fff1f16da2625751b2ae8a7cc2ac8491a8127d7e"
+source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=8edcae4e5b88e6dabc22983769add7b2de509624#8edcae4e5b88e6dabc22983769add7b2de509624"
 dependencies = [
  "bytes",
  "flate2",
@@ -1763,7 +1763,7 @@ dependencies = [
 [[package]]
 name = "tokio-btls"
 version = "0.5.6"
-source = "git+https://github.com/codeandsolder/btls-fast.git?rev=b3fff76884844d084ecd9e606abb9eb433234416#b3fff76884844d084ecd9e606abb9eb433234416"
+source = "git+https://github.com/codeandsolder/btls-fast.git?rev=8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e#8b7e25d5fddcb7ae8a7b82fd8c4a995d6d57f79e"
 dependencies = [
  "btls",
  "btls-sys",
@@ -2175,7 +2175,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 [[package]]
 name = "wreq"
 version = "0.16.1"
-source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=4848675b1c02e838ca40b6a4d5fbd07990805587#4848675b1c02e838ca40b6a4d5fbd07990805587"
+source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=3a417323d35a42bcc742d201423bec26ec57576f#3a417323d35a42bcc742d201423bec26ec57576f"
 dependencies = [
  "base64 0.23.1",
  "btls",
