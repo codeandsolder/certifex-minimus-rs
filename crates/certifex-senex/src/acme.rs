@@ -9,8 +9,8 @@ use std::{
 use certifex_core::NodeRegistration;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, BodyWrapper, BytesResponse,
-    CertificateIdentifier, ChallengeType, Error as InstantAcmeError, HttpClient, Identifier,
-    NewAccount, NewOrder, OrderStatus, RetryPolicy,
+    CertificateIdentifier, ChallengeStatus, ChallengeType, Error as InstantAcmeError, HttpClient,
+    Identifier, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
@@ -84,10 +84,21 @@ pub enum AcmeError {
     MissingDnsChallenge,
     #[error("ACME order contained a non-DNS identifier")]
     UnsupportedIdentifier,
+    #[error("persisted ACME order no longer exists: {0}")]
+    OrderGone(#[source] InstantAcmeError),
     #[error("ACME order did not become ready: {0:?}")]
     OrderNotReady(OrderStatus),
     #[error("CSR PEM has unexpected tag `{0}`")]
     UnexpectedCsrTag(String),
+}
+
+impl AcmeError {
+    pub(super) const fn order_unusable(&self) -> bool {
+        matches!(
+            self,
+            Self::OrderNotReady(OrderStatus::Invalid) | Self::OrderGone(_)
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -168,6 +179,17 @@ impl AcmeIssuer {
         registration: &NodeRegistration,
         replaces_certificate_chain_pem: Option<&str>,
     ) -> Result<String, AcmeError> {
+        let mut order = self
+            .begin_order(registration, replaces_certificate_chain_pem)
+            .await?;
+        self.finish_order(registration, &mut order).await
+    }
+
+    pub(super) async fn begin_order(
+        &self,
+        registration: &NodeRegistration,
+        replaces_certificate_chain_pem: Option<&str>,
+    ) -> Result<Order, AcmeError> {
         let identifiers = registration
             .hostnames
             .iter()
@@ -179,7 +201,7 @@ impl AcmeIssuer {
             .transpose()?;
         let replacement_id = replacement_leaf.as_ref().and_then(ari_certificate_id);
 
-        let mut order = if let Some(replacement_id) = replacement_id {
+        let order = if let Some(replacement_id) = replacement_id {
             let replacement_order = NewOrder::new(&identifiers).replaces(replacement_id);
             match self.account.new_order(&replacement_order).await {
                 Ok(order) => order,
@@ -196,6 +218,51 @@ impl AcmeIssuer {
             self.account.new_order(&NewOrder::new(&identifiers)).await?
         };
 
+        Ok(order)
+    }
+
+    pub(super) async fn resume_order(&self, url: &str) -> Result<Order, AcmeError> {
+        match self.account.order(url.to_owned()).await {
+            Ok(order) => Ok(order),
+            Err(error)
+                if matches!(&error, InstantAcmeError::Api(problem)
+                if matches!(problem.status, Some(404 | 410))) =>
+            {
+                Err(AcmeError::OrderGone(error))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) async fn finish_order(
+        &self,
+        registration: &NodeRegistration,
+        order: &mut Order,
+    ) -> Result<String, AcmeError> {
+        match order.state().status {
+            OrderStatus::Pending => self.authorize_order(order).await?,
+            OrderStatus::Ready | OrderStatus::Processing | OrderStatus::Valid => {}
+            OrderStatus::Invalid => return Err(AcmeError::OrderNotReady(OrderStatus::Invalid)),
+        }
+        match order.state().status {
+            OrderStatus::Ready => {
+                let csr = pem::parse(registration.csr_pem.as_bytes())?;
+                if csr.tag() != "CERTIFICATE REQUEST" && csr.tag() != "NEW CERTIFICATE REQUEST" {
+                    return Err(AcmeError::UnexpectedCsrTag(csr.tag().to_owned()));
+                }
+                order.finalize_csr(csr.contents()).await?;
+            }
+            OrderStatus::Processing | OrderStatus::Valid => {}
+            status @ (OrderStatus::Pending | OrderStatus::Invalid) => {
+                return Err(AcmeError::OrderNotReady(status));
+            }
+        }
+        let certificate = order.poll_certificate(&RetryPolicy::default()).await?;
+        self.cleanup_challenges(registration).await;
+        Ok(certificate)
+    }
+
+    async fn authorize_order(&self, order: &mut Order) -> Result<(), AcmeError> {
         let mut challenges = Vec::new();
         {
             let mut authorizations = order.authorizations();
@@ -219,51 +286,34 @@ impl AcmeIssuer {
             }
         }
 
-        let mut record_ids = Vec::with_capacity(challenges.len());
         for (name, value) in &challenges {
-            match self.cloudflare.create_txt(name, value).await {
-                Ok(record_id) => record_ids.push(record_id),
-                Err(error) => {
-                    self.cleanup_records(&record_ids).await;
-                    return Err(error.into());
-                }
-            }
+            self.cloudflare.ensure_txt(name, value).await?;
+        }
+        if !challenges.is_empty() {
+            sleep(self.propagation_delay).await;
         }
 
-        let result = async {
-            sleep(self.propagation_delay).await;
-
-            let mut authorizations = order.authorizations();
-            while let Some(result) = authorizations.next().await {
-                let mut authorization = result?;
-                match authorization.status {
-                    AuthorizationStatus::Pending => {
-                        let mut challenge = authorization
-                            .challenge(ChallengeType::Dns01)
-                            .ok_or(AcmeError::MissingDnsChallenge)?;
+        let mut authorizations = order.authorizations();
+        while let Some(result) = authorizations.next().await {
+            let mut authorization = result?;
+            match authorization.status {
+                AuthorizationStatus::Pending => {
+                    let mut challenge = authorization
+                        .challenge(ChallengeType::Dns01)
+                        .ok_or(AcmeError::MissingDnsChallenge)?;
+                    if challenge.status == ChallengeStatus::Pending {
                         challenge.set_ready().await?;
                     }
-                    AuthorizationStatus::Valid => {}
-                    status => return Err(AcmeError::AuthorizationState(status)),
                 }
+                AuthorizationStatus::Valid => {}
+                status => return Err(AcmeError::AuthorizationState(status)),
             }
-
-            let status = order.poll_ready(&RetryPolicy::default()).await?;
-            if status != OrderStatus::Ready {
-                return Err(AcmeError::OrderNotReady(status));
-            }
-
-            let csr = pem::parse(registration.csr_pem.as_bytes())?;
-            if csr.tag() != "CERTIFICATE REQUEST" && csr.tag() != "NEW CERTIFICATE REQUEST" {
-                return Err(AcmeError::UnexpectedCsrTag(csr.tag().to_owned()));
-            }
-            order.finalize_csr(csr.contents()).await?;
-            Ok(order.poll_certificate(&RetryPolicy::default()).await?)
         }
-        .await;
-
-        self.cleanup_records(&record_ids).await;
-        result
+        let status = order.poll_ready(&RetryPolicy::default()).await?;
+        if status != OrderStatus::Ready {
+            return Err(AcmeError::OrderNotReady(status));
+        }
+        Ok(())
     }
 
     /// Computes or refreshes the persisted renewal schedule for an issued certificate.
@@ -324,10 +374,14 @@ impl AcmeIssuer {
         }
     }
 
-    async fn cleanup_records(&self, record_ids: &[String]) {
-        for record_id in record_ids {
-            if let Err(error) = self.cloudflare.delete_record(record_id).await {
-                warn!(%record_id, %error, "failed to clean up ACME TXT record");
+    pub(super) async fn cleanup_challenges(&self, registration: &NodeRegistration) {
+        for name in &registration.hostnames {
+            if let Err(error) = self
+                .cloudflare
+                .delete_owned_txt(&format!("_acme-challenge.{name}"))
+                .await
+            {
+                warn!(%name, %error, "failed to clean up ACME TXT records");
             }
         }
     }

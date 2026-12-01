@@ -200,7 +200,8 @@ impl Controller {
         &self,
         mut registration: NodeRegistration,
     ) -> Result<HandoffOfferResponse, ControllerError> {
-        self.recover_committing_handoffs(None).await?;
+        self.recover_before_mutation().await?;
+        self.reject_pending_mutations(&registration).await?;
         self.validate_registration_scope(&registration).await?;
         self.prune_expired_handoffs().await?;
         self.reject_reserved_names(&registration).await?;
@@ -268,7 +269,8 @@ impl Controller {
         &self,
         approval: &HandoffApproval,
     ) -> Result<HandoffApprovalResponse, ControllerError> {
-        self.recover_committing_handoffs(None).await?;
+        self.recover_before_mutation().await?;
+        self.reject_pending_mutations(&approval.source).await?;
         self.prune_expired_handoffs().await?;
         let mut handoff = self
             .handoffs
@@ -282,6 +284,7 @@ impl Controller {
             self.handoffs.write().await.remove(&handoff.id);
             return Err(ControllerError::HandoffNotFound(approval.offer_id.clone()));
         }
+        self.reject_pending_mutations(&handoff.target).await?;
         self.validate_registration_scope(&approval.source).await?;
         let source_id = &approval.source.node_id;
         let names = handoff
@@ -426,6 +429,7 @@ impl Controller {
     ) -> Result<HandoffActivationResponse, ControllerError> {
         self.recover_committing_handoffs(Some(&activation.offer_id))
             .await?;
+        self.recover_pending_mutations().await?;
         let handoff = self
             .handoffs
             .read()
@@ -433,6 +437,7 @@ impl Controller {
             .get(&activation.offer_id)
             .cloned()
             .ok_or_else(|| ControllerError::HandoffNotFound(activation.offer_id.clone()))?;
+        self.reject_pending_mutations(&handoff.target).await?;
         if handoff.expired(unix_now()) {
             self.delete_handoff(&handoff.id).await?;
             self.handoffs.write().await.remove(&handoff.id);
@@ -490,6 +495,13 @@ impl Controller {
             return Err(ControllerError::NameCollision { name, node_id });
         }
         Ok(())
+    }
+
+    pub(super) async fn has_ready_handoff_target(&self, node_id: &str) -> bool {
+        let now = unix_now();
+        self.handoffs.read().await.values().any(|handoff| {
+            handoff.target.node_id == node_id && handoff.ready() && !handoff.expired(now)
+        })
     }
 
     pub(super) async fn guard_source_relinquish(
