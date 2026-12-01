@@ -32,7 +32,7 @@ impl ProxyFixture {
         proxy.activate_tls(ProxyState::prepare_tls(&bundle, &key.serialize_pem())?)?;
         let mut connector = SslConnector::builder(SslMethod::tls())?;
         connector
-            .cert_store_mut()
+            .cert_store_mut()?
             .add_cert(X509::from_der(certificate.der())?)?;
         connector.set_alpn_protos(b"\x08http/1.1")?;
         let mut server = JoinSet::new();
