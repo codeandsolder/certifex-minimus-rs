@@ -238,7 +238,7 @@ fn prepare_proxy(
             }
             Ok(None) => {}
             Err(error) => {
-                warn!(%error, "installed TLS state is unusable; registration will repair it")
+                warn!(%error, "installed TLS state is unusable; registration will repair it");
             }
         }
     }
