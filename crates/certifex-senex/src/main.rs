@@ -306,20 +306,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_state(AppState {
             controller: controller.clone(),
         });
-    let _renewal_task = tokio::spawn(renewal_loop(
-        Arc::clone(&controller),
-        Duration::from_secs(args.renewal_check_seconds.max(1)),
-    ));
-    drop(controller);
-
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     info!(listen = %args.listen, "certifex-senex listening");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
-    Ok(())
+    // Neither root service may silently disappear. The maintenance future
+    // shares the HTTP server's lifetime; a panic propagates to main.
+    tokio::select! {
+        result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => result.map_err(Into::into),
+        () = renewal_loop(controller, Duration::from_secs(args.renewal_check_seconds.max(1))) => {
+            Err(io::Error::other("registrar renewal loop exited").into())
+        }
+    }
 }
 
 async fn renewal_loop(controller: Arc<Controller>, cadence: Duration) {
