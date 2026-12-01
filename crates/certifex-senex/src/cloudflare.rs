@@ -113,27 +113,41 @@ impl Cloudflare {
         Ok(())
     }
 
-    /// Creates a temporary TXT record and returns its Cloudflare record ID.
-    ///
-    /// # Errors
-    /// Returns an error when Cloudflare rejects the record.
-    pub async fn create_txt(&self, name: &str, value: &str) -> Result<String, CloudflareError> {
-        for stale in self.records("TXT", name).await? {
-            if is_owned(&stale) {
-                self.delete_record(&stale.id).await?;
+    /// Ensures a temporary managed TXT record exists without disturbing a
+    /// matching challenge that the CA may already be validating.
+    pub async fn ensure_txt(&self, name: &str, value: &str) -> Result<(), CloudflareError> {
+        let mut found = false;
+        for record in self.records("TXT", name).await? {
+            if !is_owned(&record) {
+                continue;
+            }
+            if record.content == value && !found {
+                found = true;
+            } else {
+                self.delete_record(&record.id).await?;
             }
         }
+        if !found {
+            let request = RecordWrite {
+                kind: "TXT",
+                name,
+                content: value,
+                ttl: 60,
+                proxied: None,
+                comment: Some(MANAGED_COMMENT),
+            };
+            let _: DnsRecord = self.post(&self.records_path(), &request).await?;
+        }
+        Ok(())
+    }
 
-        let request = RecordWrite {
-            kind: "TXT",
-            name,
-            content: value,
-            ttl: 60,
-            proxied: None,
-            comment: Some(MANAGED_COMMENT),
-        };
-        let record: DnsRecord = self.post(&self.records_path(), &request).await?;
-        Ok(record.id)
+    pub async fn delete_owned_txt(&self, name: &str) -> Result<(), CloudflareError> {
+        for record in self.records("TXT", name).await? {
+            if is_owned(&record) {
+                self.delete_record(&record.id).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Deletes a DNS record by Cloudflare record ID.

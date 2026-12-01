@@ -1,6 +1,7 @@
 mod acme;
 mod cloudflare;
 mod handoff;
+mod mutation;
 mod telemetry;
 
 use std::{
@@ -28,6 +29,7 @@ use certifex_core::{
 };
 use clap::Parser;
 use cloudflare::{Cloudflare, CloudflareError};
+use mutation::PendingMutation;
 use serde::{Deserialize, Serialize};
 use telemetry::Telemetry;
 use thiserror::Error;
@@ -101,6 +103,7 @@ struct Controller {
     cloudflare: Cloudflare,
     issuer: AcmeIssuer,
     nodes_dir: PathBuf,
+    mutations_dir: PathBuf,
     nodes: RwLock<BTreeMap<String, StoredNode>>,
     handoffs_dir: PathBuf,
     handoffs: RwLock<BTreeMap<String, handoff::StoredHandoff>>,
@@ -176,6 +179,12 @@ enum ControllerError {
         expected: u64,
         actual: u64,
     },
+    #[error("node `{0}` has an approved hostname handoff awaiting activation")]
+    HandoffTargetBusy(String),
+    #[error("node `{0}` has a durable mutation awaiting completion")]
+    PendingMutation(String),
+    #[error("invalid persisted mutation for node `{0}`")]
+    InvalidMutation(String),
     #[error("certificate generation counter is exhausted")]
     GenerationExhausted,
     #[error("stored node identity is invalid: {0}")]
@@ -209,11 +218,14 @@ impl ControllerError {
             | Self::HandoffOwnershipChanged(_)
             | Self::HandoffSourcesChanged(_)
             | Self::HandoffSourceMustKeepServing { .. }
+            | Self::HandoffTargetBusy(_)
             | Self::HandoffNotPrepared(_)
             | Self::HandoffActivationTargetMismatch { .. }
             | Self::HandoffActivationGenerationMismatch { .. } => StatusCode::CONFLICT,
             Self::Cloudflare(_) | Self::Acme(_) => StatusCode::BAD_GATEWAY,
+            Self::PendingMutation(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::GenerationExhausted
+            | Self::InvalidMutation(_)
             | Self::Identity(_)
             | Self::Io(_)
             | Self::Json(_)
@@ -468,7 +480,10 @@ impl Controller {
         let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         let nodes_dir = state_dir.join("nodes");
         let handoffs_dir = state_dir.join("handoffs");
+        let mutations_dir = state_dir.join("mutations");
         fs::create_dir_all(&nodes_dir).await?;
+        fs::create_dir_all(&mutations_dir).await?;
+        fs::File::open(&state_dir).await?.sync_all().await?;
         let mut nodes = BTreeMap::new();
         let mut entries = fs::read_dir(&nodes_dir).await?;
         loop {
@@ -489,6 +504,7 @@ impl Controller {
             cloudflare,
             issuer,
             nodes_dir,
+            mutations_dir,
             nodes: RwLock::new(nodes),
             handoffs_dir,
             handoffs: RwLock::new(handoffs),
@@ -500,102 +516,57 @@ impl Controller {
         &self,
         registration: NodeRegistration,
     ) -> Result<RegistrationResponse, ControllerError> {
-        self.recover_committing_handoffs(None).await?;
+        self.recover_before_mutation().await?;
         self.validate_registration_scope(&registration).await?;
+        if let Some(response) = self.pending_registration_response(&registration).await? {
+            return Ok(response);
+        }
         if let Some(response) = self.reconcile_handoff(&registration).await? {
             return Ok(response);
+        }
+        if self.has_ready_handoff_target(&registration.node_id).await {
+            return Err(ControllerError::HandoffTargetBusy(
+                registration.node_id.clone(),
+            ));
         }
         self.reject_hostname_conflicts(&registration).await?;
 
         let old = self.nodes.read().await.get(&registration.node_id).cloned();
         self.guard_source_relinquish(&registration, old.as_ref())
             .await?;
-        if registration.hostnames.is_empty() {
-            return self.deregister_node(&registration, old.as_ref()).await;
-        }
-
-        self.reconcile_dns(&registration, old.as_ref()).await?;
-        let (certificate, renewal) = self
-            .certificate_for_registration(&registration, old.as_ref())
-            .await?;
-        let response_certificate = (registration.installed_generation
-            != Some(certificate.generation))
-        .then(|| certificate.clone());
-        let stored = StoredNode {
-            registration,
-            certificate,
-            renewal,
-            released_hostnames: BTreeSet::new(),
+        let reused = if registration.hostnames.is_empty() {
+            let Some(previous) = &old else {
+                return Ok(RegistrationResponse {
+                    certificate: None,
+                    handoff_activation: None,
+                });
+            };
+            Some((previous.certificate.clone(), None))
+        } else if let Some(previous) = &old
+            && previous.certificate.hostnames == registration.hostnames
+            && same_csr_public_key(&previous.registration.csr_pem, &registration.csr_pem)?
+        {
+            Some((previous.certificate.clone(), previous.renewal.clone()))
+        } else {
+            None
         };
-        self.persist_node(&stored).await?;
-        self.telemetry.node_state(
-            &stored.registration.node_id,
-            stored.certificate.generation,
-            stored.renewal.as_ref().map(|schedule| schedule.renew_after),
-            stored
-                .renewal
-                .as_ref()
-                .and_then(|schedule| schedule.ari_check_after),
-        );
-        self.nodes
-            .write()
-            .await
-            .insert(stored.registration.node_id.clone(), stored);
-
+        let node_id = registration.node_id.clone();
+        let installed_generation = registration.installed_generation;
+        let deregistering = registration.hostnames.is_empty();
+        let mutation = PendingMutation::registration(registration, old.as_ref(), reused)?;
+        self.run_mutation(mutation).await?;
+        let nodes = self.nodes.read().await;
+        let stored = nodes
+            .get(&node_id)
+            .ok_or_else(|| ControllerError::InvalidMutation(node_id.clone()))?;
+        let certificate = (!deregistering
+            && installed_generation != Some(stored.certificate.generation))
+        .then(|| stored.certificate.clone());
+        drop(nodes);
         Ok(RegistrationResponse {
-            certificate: response_certificate,
+            certificate,
             handoff_activation: None,
         })
-    }
-
-    async fn deregister_node(
-        &self,
-        registration: &NodeRegistration,
-        previous: Option<&StoredNode>,
-    ) -> Result<RegistrationResponse, ControllerError> {
-        if let Some(previous) = previous {
-            for old_name in &previous.registration.hostnames {
-                if previous.owns_hostname(old_name) {
-                    self.cloudflare.delete_owned_a(old_name).await?;
-                }
-            }
-            let tombstone = deregistration_tombstone(registration, previous);
-            self.persist_node(&tombstone).await?;
-            self.nodes
-                .write()
-                .await
-                .insert(registration.node_id.clone(), tombstone);
-            info!(
-                node_id = %registration.node_id,
-                generation = previous.certificate.generation,
-                "node relinquished its final managed hostname"
-            );
-        }
-        Ok(RegistrationResponse {
-            certificate: None,
-            handoff_activation: None,
-        })
-    }
-
-    async fn reconcile_dns(
-        &self,
-        registration: &NodeRegistration,
-        previous: Option<&StoredNode>,
-    ) -> Result<(), ControllerError> {
-        for name in &registration.hostnames {
-            self.cloudflare
-                .ensure_a(name, registration.tailscale_ip)
-                .await?;
-        }
-        if let Some(previous) = previous {
-            let current = registration.hostnames.iter().collect::<BTreeSet<_>>();
-            for old_name in &previous.registration.hostnames {
-                if previous.owns_hostname(old_name) && !current.contains(old_name) {
-                    self.cloudflare.delete_owned_a(old_name).await?;
-                }
-            }
-        }
-        Ok(())
     }
 
     async fn certificate_for_registration(
@@ -653,8 +624,8 @@ impl Controller {
 
     async fn maintain_renewals(&self) {
         let _serial = self.reconcile.lock().await;
-        if let Err(error) = self.recover_committing_handoffs(None).await {
-            warn!(%error, "failed to resume committed hostname handoff");
+        if let Err(error) = self.recover_before_mutation().await {
+            warn!(%error, "failed to recover durable node mutations");
             return;
         }
         let node_ids = self.nodes.read().await.keys().cloned().collect::<Vec<_>>();
@@ -671,6 +642,13 @@ impl Controller {
             return Ok(());
         };
         if stored.registration.hostnames.is_empty() || !stored.released_hostnames.is_empty() {
+            return Ok(());
+        }
+        if self
+            .reject_pending_mutations(&stored.registration)
+            .await
+            .is_err()
+        {
             return Ok(());
         }
         let now = unix_now();
@@ -692,49 +670,14 @@ impl Controller {
             false
         };
 
-        let renewed = if stored
+        if stored
             .renewal
             .as_ref()
             .is_some_and(|schedule| schedule.renewal_due(now))
         {
-            let generation = stored
-                .certificate
-                .generation
-                .checked_add(1)
-                .ok_or(ControllerError::GenerationExhausted)?;
-            let old_chain = stored.certificate.certificate_chain_pem.clone();
-            match self
-                .issue_bundle(&stored.registration, generation, Some(&old_chain))
-                .await
-            {
-                Ok((certificate, renewal)) => {
-                    info!(%node_id, generation, "renewed certificate while node may be offline");
-                    stored.certificate = certificate;
-                    stored.renewal = renewal;
-                    true
-                }
-                Err(error) => {
-                    if let Some(schedule) = stored.renewal.as_mut() {
-                        defer_renewal_after_failure(schedule, now);
-                        let renew_after = schedule.renew_after;
-                        let ari_check_after = schedule.ari_check_after;
-                        self.persist_node(&stored).await?;
-                        self.telemetry.node_state(
-                            node_id,
-                            stored.certificate.generation,
-                            Some(renew_after),
-                            ari_check_after,
-                        );
-                        self.nodes.write().await.insert(node_id.to_owned(), stored);
-                    }
-                    return Err(error);
-                }
-            }
-        } else {
-            false
-        };
-
-        if schedule_refreshed || renewed {
+            self.run_mutation(PendingMutation::renewal(&stored)?)
+                .await?;
+        } else if schedule_refreshed {
             self.persist_node(&stored).await?;
             self.telemetry.node_state(
                 node_id,
@@ -856,15 +799,6 @@ async fn durable_replace(path: &std::path::Path, contents: &[u8]) -> io::Result<
     fs::File::open(parent).await?.sync_all().await
 }
 
-fn deregistration_tombstone(registration: &NodeRegistration, previous: &StoredNode) -> StoredNode {
-    StoredNode {
-        registration: registration.clone(),
-        certificate: previous.certificate.clone(),
-        renewal: None,
-        released_hostnames: BTreeSet::new(),
-    }
-}
-
 fn same_csr_public_key(left: &str, right: &str) -> Result<bool, IdentityError> {
     Ok(csr_public_key_spki_der(left)? == csr_public_key_spki_der(right)?)
 }
@@ -889,16 +823,6 @@ fn replacement_chain<'a>(
         .iter()
         .any(|name| registration.hostnames.contains(name))
         .then_some(previous.certificate.certificate_chain_pem.as_str())
-}
-
-fn defer_renewal_after_failure(schedule: &mut RenewalSchedule, now: i64) {
-    let retry_at = now.saturating_add(RENEWAL_FAILURE_BACKOFF_SECONDS);
-    schedule.renew_after = schedule.renew_after.max(retry_at);
-    schedule.ari_check_after = Some(
-        schedule
-            .ari_check_after
-            .map_or(retry_at, |deadline| deadline.max(retry_at)),
-    );
 }
 
 fn encoded_node_id(node_id: &str) -> String {
@@ -1070,68 +994,6 @@ mod tests {
         assert!(same_csr_public_key(&first, &second)?);
         assert!(!same_csr_public_key(&first, &other)?);
         Ok(())
-    }
-
-    #[test]
-    fn deregistration_tombstone_releases_names_but_preserves_generation()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let identity = NodeIdentity::generate()?;
-        let previous = StoredNode {
-            registration: NodeRegistration {
-                node_id: "node".to_owned(),
-                tailscale_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
-                hostnames: vec!["one.example.com".to_owned()],
-                csr_pem: identity.csr_pem(&["one.example.com".to_owned()])?,
-                installed_generation: Some(41),
-            },
-            certificate: CertificateBundle {
-                generation: 41,
-                hostnames: vec!["one.example.com".to_owned()],
-                certificate_chain_pem: "certificate".to_owned(),
-            },
-            renewal: Some(RenewalSchedule {
-                renew_after: 123,
-                ari_check_after: Some(456),
-                ari_window_start: None,
-                ari_window_end: None,
-            }),
-            released_hostnames: BTreeSet::new(),
-        };
-        let replacement_identity = NodeIdentity::generate()?;
-        let deregistration = NodeRegistration {
-            node_id: "node".to_owned(),
-            tailscale_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
-            hostnames: Vec::new(),
-            csr_pem: replacement_identity.csr_pem(&[])?,
-            installed_generation: Some(41),
-        };
-
-        let tombstone = deregistration_tombstone(&deregistration, &previous);
-
-        assert_eq!(tombstone.registration.hostnames, Vec::<String>::new());
-        assert_eq!(tombstone.certificate.generation, 41);
-        assert_eq!(tombstone.certificate.hostnames, vec!["one.example.com"]);
-        assert!(tombstone.renewal.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn failed_renewal_defers_both_issue_and_ari_retry() {
-        let now = 1_000_000;
-        let mut schedule = RenewalSchedule {
-            renew_after: now - 1,
-            ari_check_after: Some(now - 10),
-            ari_window_start: Some(now - 100),
-            ari_window_end: Some(now + 100),
-        };
-
-        defer_renewal_after_failure(&mut schedule, now);
-
-        let retry_at = now + RENEWAL_FAILURE_BACKOFF_SECONDS;
-        assert_eq!(schedule.renew_after, retry_at);
-        assert_eq!(schedule.ari_check_after, Some(retry_at));
-        assert!(!schedule.renewal_due(retry_at - 1));
-        assert!(schedule.renewal_due(retry_at));
     }
 
     #[test]
