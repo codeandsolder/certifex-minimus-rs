@@ -1,5 +1,6 @@
 //! Durable ordinary node mutations. The journal is authoritative until its
 //! deletion is durable; the committed node snapshot may already have advanced.
+use certifex_core::Generation;
 use std::{collections::BTreeSet, future::Future, io, net::IpAddr, path::PathBuf};
 
 use certifex_core::{CertificateBundle, NodeRegistration, RegistrationResponse};
@@ -26,7 +27,7 @@ enum MutationKind {
 #[serde(tag = "phase", rename_all = "snake_case")]
 enum Phase {
     NeedCertificate {
-        generation: u64,
+        generation: Generation,
         replacement_chain: Option<String>,
         order_url: Option<String>,
     },
@@ -150,15 +151,14 @@ impl PendingMutation {
             return false;
         }
         let certificate = match &self.phase {
-            Phase::NeedCertificate { generation, .. } => {
-                return *generation > 0 && !self.registration.hostnames.is_empty();
+            Phase::NeedCertificate { .. } => {
+                return !self.registration.hostnames.is_empty();
             }
             Phase::Issued { certificate } | Phase::Prepared { certificate, .. } => certificate,
         };
-        certificate.generation > 0
-            && (certificate.hostnames == self.registration.hostnames
-                || self.registration.hostnames.is_empty()
-                    && matches!(&self.phase, Phase::Prepared { renewal: None, .. }))
+        certificate.hostnames == self.registration.hostnames
+            || self.registration.hostnames.is_empty()
+                && matches!(&self.phase, Phase::Prepared { renewal: None, .. })
     }
 
     fn conflicts(&self, registration: &NodeRegistration) -> bool {
@@ -174,7 +174,9 @@ fn new_certificate_phase(
     replacement: Option<&str>,
 ) -> Result<Phase, ControllerError> {
     let generation = previous
-        .map_or(Some(1), |node| node.certificate.generation.checked_add(1))
+        .map_or(Some(Generation::MIN), |node| {
+            node.certificate.generation.checked_add(1)
+        })
         .ok_or(ControllerError::GenerationExhausted)?;
     Ok(Phase::NeedCertificate {
         generation,
@@ -489,7 +491,7 @@ impl MutationIo for Controller {
         {
             self.telemetry.certificate_issued();
         }
-        info!(%node_id, generation, "committed durable node mutation");
+        info!(%node_id, %generation, "committed durable node mutation");
         Ok(())
     }
 
@@ -670,14 +672,14 @@ mod tests {
             tailscale_ip: IpAddr::from([100, 64, 0, 1]),
             hostnames,
             csr_pem,
-            installed_generation: Some(7),
+            installed_generation: Some(Generation::MIN.saturating_add(6)),
         })
     }
 
     fn previous(registration: NodeRegistration) -> StoredNode {
         StoredNode {
             certificate: CertificateBundle {
-                generation: 7,
+                generation: Generation::MIN.saturating_add(6),
                 hostnames: registration.hostnames.clone(),
                 certificate_chain_pem: "old certificate".to_owned(),
             },
@@ -741,7 +743,7 @@ mod tests {
             }
             assert!(io.read_pending().await?.is_none());
             let committed: StoredNode = serde_json::from_slice(&fs::read(io.node()).await?)?;
-            assert_eq!(committed.certificate.generation, expected_generation);
+            assert_eq!(committed.certificate.generation.get(), expected_generation);
             assert_eq!(
                 committed.registration.hostnames,
                 mutation.registration.hostnames
@@ -890,10 +892,10 @@ mod tests {
         assert!(matches!(
             admission,
             RegistrationAdmission::Serve(RegistrationResponse::Install {
-                certificate: CertificateBundle { generation: 7, .. },
-            })
+                certificate: CertificateBundle { generation, .. },
+            }) if generation.get() == 7
         ));
-        desired.installed_generation = Some(7);
+        desired.installed_generation = Some(Generation::MIN.saturating_add(6));
         let admission = pending.admit_registration(&desired, Some(&current))?;
         assert!(matches!(
             admission,

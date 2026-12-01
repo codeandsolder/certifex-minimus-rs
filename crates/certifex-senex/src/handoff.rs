@@ -1,3 +1,4 @@
+use certifex_core::Generation;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -28,17 +29,25 @@ use super::{
 const HANDOFF_OFFER_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoredHandoff {
     id: String,
     target: NodeRegistration,
     sources: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    approvals: BTreeSet<String>,
-    #[serde(default)]
-    prepared: Option<PreparedHandoff>,
-    #[serde(default)]
-    committing: bool,
+    phase: HandoffPhase,
     updated_at: i64,
+}
+
+/// Approval progress, a reserved target, a prepared certificate and an
+/// irrevocable commit are distinct persisted states. Only the last two
+/// carry certificate material, and only the first carries partial approvals.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum HandoffPhase {
+    AwaitingApprovals { approvals: BTreeSet<String> },
+    Approved,
+    Prepared { bundle: PreparedHandoff },
+    Committing { bundle: PreparedHandoff },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,14 +57,69 @@ struct PreparedHandoff {
 }
 
 impl StoredHandoff {
-    fn ready(&self) -> bool {
-        self.sources
-            .keys()
-            .all(|source| self.approvals.contains(source))
+    const fn ready(&self) -> bool {
+        !matches!(self.phase, HandoffPhase::AwaitingApprovals { .. })
+    }
+
+    fn approved_by(&self, source: &str) -> bool {
+        match &self.phase {
+            HandoffPhase::AwaitingApprovals { approvals } => approvals.contains(source),
+            _ => self.sources.contains_key(source),
+        }
+    }
+
+    fn approve(&mut self, source: &str) {
+        if let HandoffPhase::AwaitingApprovals { approvals } = &mut self.phase {
+            approvals.insert(source.to_owned());
+            if self.sources.keys().all(|source| approvals.contains(source)) {
+                self.phase = HandoffPhase::Approved;
+            }
+        }
+    }
+
+    const fn prepared(&self) -> Option<&PreparedHandoff> {
+        match &self.phase {
+            HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle } => Some(bundle),
+            HandoffPhase::AwaitingApprovals { .. } | HandoffPhase::Approved => None,
+        }
+    }
+
+    const fn committing(&self) -> bool {
+        matches!(self.phase, HandoffPhase::Committing { .. })
     }
 
     const fn expired(&self, now: i64) -> bool {
-        !self.committing && self.updated_at.saturating_add(HANDOFF_OFFER_TTL_SECONDS) < now
+        !self.committing() && self.updated_at.saturating_add(HANDOFF_OFFER_TTL_SECONDS) < now
+    }
+
+    fn validate(&self) -> bool {
+        if self.sources.is_empty()
+            || self.target.validate().is_err()
+            || self.sources.contains_key(&self.target.node_id)
+        {
+            return false;
+        }
+        let mut moved = BTreeSet::new();
+        if self.sources.values().any(|names| {
+            names.is_empty()
+                || names
+                    .iter()
+                    .any(|name| !self.target.hostnames.contains(name) || !moved.insert(name))
+        }) {
+            return false;
+        }
+        match &self.phase {
+            HandoffPhase::AwaitingApprovals { approvals } => {
+                approvals.len() < self.sources.len()
+                    && approvals
+                        .iter()
+                        .all(|source| self.sources.contains_key(source))
+            }
+            HandoffPhase::Approved => true,
+            HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle } => {
+                bundle.certificate.hostnames == self.target.hostnames
+            }
+        }
     }
 
     fn moved_hostnames(&self) -> Vec<String> {
@@ -90,6 +154,11 @@ pub async fn load_handoffs(
             continue;
         }
         let handoff = serde_json::from_slice::<StoredHandoff>(&fs::read(entry.path()).await?)?;
+        if !handoff.validate()
+            || entry.file_name() != std::ffi::OsStr::new(&format!("{}.json", handoff.id))
+        {
+            return Err(ControllerError::InvalidHandoff(handoff.id));
+        }
         if handoff.expired(now) {
             fs::remove_file(entry.path()).await?;
             continue;
@@ -244,9 +313,9 @@ impl Controller {
             id: id.clone(),
             target: registration,
             sources,
-            approvals: BTreeSet::new(),
-            prepared: None,
-            committing: false,
+            phase: HandoffPhase::AwaitingApprovals {
+                approvals: BTreeSet::new(),
+            },
             updated_at: now,
         };
         self.persist_handoff(&handoff).await?;
@@ -322,7 +391,7 @@ impl Controller {
             });
         }
 
-        handoff.approvals.insert(source_id.clone());
+        handoff.approve(source_id);
         if handoff.ready() {
             let current_sources = self.active_conflicts(&handoff.target).await;
             if current_sources != handoff.sources {
@@ -339,7 +408,7 @@ impl Controller {
         let remaining_node_ids = handoff
             .sources
             .keys()
-            .filter(|source| !handoff.approvals.contains(*source))
+            .filter(|source| !handoff.approved_by(source))
             .cloned()
             .collect::<Vec<_>>();
         let ready = remaining_node_ids.is_empty();
@@ -381,7 +450,7 @@ impl Controller {
         let missing = handoff
             .sources
             .keys()
-            .filter(|source| !handoff.approvals.contains(*source))
+            .filter(|source| !handoff.approved_by(source))
             .cloned()
             .collect::<Vec<_>>();
         if !missing.is_empty() {
@@ -391,16 +460,18 @@ impl Controller {
             });
         }
 
-        if handoff.prepared.is_none() {
+        if matches!(handoff.phase, HandoffPhase::Approved) {
             self.validate_handoff_sources(&handoff).await?;
             let previous = self.nodes.read().await.get(&registration.node_id).cloned();
             let (certificate, renewal) = self
                 .certificate_for_registration(registration, previous.as_ref())
                 .await?;
-            handoff.prepared = Some(PreparedHandoff {
-                certificate,
-                renewal,
-            });
+            handoff.phase = HandoffPhase::Prepared {
+                bundle: PreparedHandoff {
+                    certificate,
+                    renewal,
+                },
+            };
             handoff.updated_at = unix_now();
             self.persist_handoff(&handoff).await?;
             self.handoffs
@@ -410,8 +481,7 @@ impl Controller {
         }
 
         let prepared = handoff
-            .prepared
-            .as_ref()
+            .prepared()
             .ok_or_else(|| ControllerError::HandoffNotFound(handoff.id.clone()))?;
         Ok(Some(RegistrationResponse::ActivateHandoff {
             certificate: prepared.certificate.clone(),
@@ -450,8 +520,7 @@ impl Controller {
             });
         }
         let prepared = handoff
-            .prepared
-            .as_ref()
+            .prepared()
             .ok_or_else(|| ControllerError::HandoffNotPrepared(handoff.id.clone()))?;
         if prepared.certificate.generation != activation.generation {
             return Err(ControllerError::HandoffActivationGenerationMismatch {
@@ -462,8 +531,10 @@ impl Controller {
         }
 
         let mut handoff = handoff;
-        if !handoff.committing {
-            handoff.committing = true;
+        if let HandoffPhase::Prepared { bundle } = &handoff.phase {
+            handoff.phase = HandoffPhase::Committing {
+                bundle: bundle.clone(),
+            };
             handoff.updated_at = unix_now();
             self.persist_handoff(&handoff).await?;
             self.handoffs
@@ -511,7 +582,7 @@ impl Controller {
         let handoffs = self.handoffs.read().await;
         let now = unix_now();
         for handoff in handoffs.values() {
-            if handoff.expired(now) || !handoff.approvals.contains(&registration.node_id) {
+            if handoff.expired(now) || !handoff.approved_by(&registration.node_id) {
                 continue;
             }
             let Some(names) = handoff.sources.get(&registration.node_id) else {
@@ -639,7 +710,18 @@ impl Controller {
         candidate: &StoredHandoff,
     ) -> Result<(), ControllerError> {
         let handoffs = self.handoffs.read().await;
-        if let Some((name, node_id)) = conflicting_ready_handoff(&handoffs, candidate, unix_now()) {
+        let now = unix_now();
+        if handoffs.values().any(|existing| {
+            existing.id != candidate.id
+                && existing.target.node_id == candidate.target.node_id
+                && existing.ready()
+                && !existing.expired(now)
+        }) {
+            return Err(ControllerError::HandoffTargetBusy(
+                candidate.target.node_id.clone(),
+            ));
+        }
+        if let Some((name, node_id)) = conflicting_ready_handoff(&handoffs, candidate, now) {
             return Err(ControllerError::HandoffReserved { name, node_id });
         }
         drop(handoffs);
@@ -658,13 +740,12 @@ impl Controller {
             .read()
             .await
             .values()
-            .filter(|handoff| handoff.committing && except != Some(handoff.id.as_str()))
+            .filter(|handoff| handoff.committing() && except != Some(handoff.id.as_str()))
             .cloned()
             .collect::<Vec<_>>();
         for handoff in pending {
             let prepared = handoff
-                .prepared
-                .as_ref()
+                .prepared()
                 .ok_or_else(|| ControllerError::HandoffNotPrepared(handoff.id.clone()))?;
             let mut registration = handoff.target.clone();
             registration.installed_generation = Some(prepared.certificate.generation);
@@ -679,8 +760,7 @@ impl Controller {
         registration: &NodeRegistration,
     ) -> Result<(), ControllerError> {
         let prepared = handoff
-            .prepared
-            .as_ref()
+            .prepared()
             .ok_or_else(|| ControllerError::HandoffNotFound(handoff.id.clone()))?;
         self.validate_handoff_sources(handoff).await?;
 
@@ -862,9 +942,9 @@ mod tests {
             id: "offer".to_owned(),
             target: target.clone(),
             sources: BTreeMap::from([("old".to_owned(), vec!["svc.example.com".to_owned()])]),
-            approvals: BTreeSet::new(),
-            prepared: None,
-            committing: false,
+            phase: HandoffPhase::AwaitingApprovals {
+                approvals: BTreeSet::new(),
+            },
             updated_at: 1,
         };
 
@@ -890,15 +970,15 @@ mod tests {
                 ("old-a".to_owned(), vec!["one.example.com".to_owned()]),
                 ("old-b".to_owned(), vec!["two.example.com".to_owned()]),
             ]),
-            approvals: BTreeSet::new(),
-            prepared: None,
-            committing: false,
+            phase: HandoffPhase::AwaitingApprovals {
+                approvals: BTreeSet::new(),
+            },
             updated_at: 1,
         };
         assert!(!handoff.ready());
-        handoff.approvals.insert("old-a".to_owned());
+        handoff.approve("old-a");
         assert!(!handoff.ready());
-        handoff.approvals.insert("old-b".to_owned());
+        handoff.approve("old-b");
         assert!(handoff.ready());
         Ok(())
     }
@@ -916,9 +996,7 @@ mod tests {
                 &["moved-a.example.com", "free.example.com"],
             )?,
             sources: BTreeMap::from([("old-a".to_owned(), vec!["moved-a.example.com".to_owned()])]),
-            approvals: BTreeSet::from(["old-a".to_owned()]),
-            prepared: None,
-            committing: false,
+            phase: HandoffPhase::Approved,
             updated_at: 1,
         };
         let mut second = StoredHandoff {
@@ -929,9 +1007,7 @@ mod tests {
                 &["moved-b.example.com", "free.example.com"],
             )?,
             sources: BTreeMap::from([("old-b".to_owned(), vec!["moved-b.example.com".to_owned()])]),
-            approvals: BTreeSet::from(["old-b".to_owned()]),
-            prepared: None,
-            committing: false,
+            phase: HandoffPhase::Approved,
             updated_at: 1,
         };
         assert!(first.ready());
@@ -945,8 +1021,12 @@ mod tests {
             conflicting_ready_handoff(&handoffs, &second, HANDOFF_OFFER_TTL_SECONDS + 2),
             None
         );
-        first.approvals.clear();
-        second.approvals.clear();
+        first.phase = HandoffPhase::AwaitingApprovals {
+            approvals: BTreeSet::new(),
+        };
+        second.phase = HandoffPhase::AwaitingApprovals {
+            approvals: BTreeSet::new(),
+        };
         let handoffs = BTreeMap::from([(first.id.clone(), first)]);
         assert_eq!(conflicting_ready_handoff(&handoffs, &second, 1), None);
         Ok(())
@@ -960,18 +1040,59 @@ mod tests {
             id: "offer".to_owned(),
             target: registration(&identity, "new", &["svc.example.com"])?,
             sources: BTreeMap::from([("old".to_owned(), vec!["svc.example.com".to_owned()])]),
-            approvals: BTreeSet::new(),
-            prepared: None,
-            committing: false,
+            phase: HandoffPhase::AwaitingApprovals {
+                approvals: BTreeSet::new(),
+            },
             updated_at: 1,
         };
-        handoff.approvals.insert("old".to_owned());
+        handoff.approve("old");
         assert!(!handoff.expired(HANDOFF_OFFER_TTL_SECONDS));
         assert!(handoff.expired(HANDOFF_OFFER_TTL_SECONDS + 2));
         handoff.updated_at = HANDOFF_OFFER_TTL_SECONDS;
         assert!(!handoff.expired(HANDOFF_OFFER_TTL_SECONDS * 2));
-        handoff.committing = true;
+        handoff.phase = HandoffPhase::Committing {
+            bundle: PreparedHandoff {
+                certificate: certifex_core::CertificateBundle {
+                    generation: Generation::MIN,
+                    hostnames: handoff.target.hostnames.clone(),
+                    certificate_chain_pem: "certificate".to_owned(),
+                },
+                renewal: None,
+            },
+        };
         assert!(!handoff.expired(i64::MAX));
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_phase_rejects_incomplete_commit_and_inconsistent_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(serde_json::from_str::<HandoffPhase>(r#"{"state":"committing"}"#).is_err());
+        assert!(
+            serde_json::from_str::<HandoffPhase>(r#"{"state":"prepared","approvals":[]}"#).is_err()
+        );
+        let identity = NodeIdentity::generate()?;
+        let mut handoff = StoredHandoff {
+            id: "offer".to_owned(),
+            target: registration(&identity, "target", &["svc.example.com"])?,
+            sources: BTreeMap::from([("source".to_owned(), vec!["svc.example.com".to_owned()])]),
+            phase: HandoffPhase::AwaitingApprovals {
+                approvals: BTreeSet::new(),
+            },
+            updated_at: 1,
+        };
+        assert!(handoff.validate());
+        handoff.approve("source");
+        assert!(handoff.ready());
+        assert!(handoff.validate());
+        let bytes = serde_json::to_vec(&handoff)?;
+        let decoded: StoredHandoff = serde_json::from_slice(&bytes)?;
+        assert!(decoded.ready());
+        assert!(decoded.validate());
+        handoff.phase = HandoffPhase::AwaitingApprovals {
+            approvals: BTreeSet::from(["source".to_owned()]),
+        };
+        assert!(!handoff.validate());
         Ok(())
     }
 }

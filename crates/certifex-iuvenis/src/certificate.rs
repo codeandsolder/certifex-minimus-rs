@@ -1,3 +1,4 @@
+use certifex_core::Generation;
 use certifex_core::{CertificateBundle, NodeIdentity};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use thiserror::Error;
@@ -134,7 +135,7 @@ mod tests {
         let certificate = CertificateParams::new(names.to_vec())?.self_signed(&key)?;
         Ok((
             CertificateBundle {
-                generation: 1,
+                generation: Generation::MIN,
                 hostnames: names.to_vec(),
                 certificate_chain_pem: certificate.pem(),
             },

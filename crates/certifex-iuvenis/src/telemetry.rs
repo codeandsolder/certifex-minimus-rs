@@ -1,3 +1,4 @@
+use certifex_core::Generation;
 use lurkmoar::{Client, ClientBuilder};
 use std::{
     collections::BTreeMap,
@@ -85,7 +86,7 @@ impl Telemetry {
         }
     }
 
-    pub fn certificate_installed(&self, generation: u64) {
+    pub fn certificate_installed(&self, generation: Generation) {
         if let Some(inner) = &self.inner {
             inner
                 .metrics
@@ -94,7 +95,7 @@ impl Telemetry {
             inner
                 .metrics
                 .certificate_generation
-                .store(generation, Ordering::Relaxed);
+                .store(generation.get(), Ordering::Relaxed);
             inner.mark_dirty();
         }
     }

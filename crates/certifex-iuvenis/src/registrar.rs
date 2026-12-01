@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use certifex_core::Generation;
 use certifex_core::{
     HandoffActivationRequest, HandoffActivationResponse, HandoffApproval, HandoffApprovalResponse,
     HandoffOfferResponse, NodeRegistration, RegistrationResponse,
@@ -190,7 +191,7 @@ mod tests {
             tailscale_ip: IpAddr::from([100, 64, 0, 1]),
             hostnames: vec!["svc.example.com".to_owned()],
             csr_pem: "csr".to_owned(),
-            installed_generation: Some(7),
+            installed_generation: Some(Generation::MIN.saturating_add(6)),
         }
     }
 
@@ -261,7 +262,7 @@ mod tests {
                 tailscale_ip: IpAddr::from([100, 64, 0, 2]),
                 hostnames: vec!["svc.example.com".to_owned()],
                 csr_pem: "csr".to_owned(),
-                installed_generation: Some(7),
+                installed_generation: Some(Generation::MIN.saturating_add(6)),
             },
         };
         let endpoint = format!("http://{address}/v1/handoff/approve");
@@ -287,7 +288,7 @@ mod tests {
             offer_id: "abc".to_owned(),
             node_id: "new".to_owned(),
             tailscale_ip: IpAddr::from([100, 64, 0, 3]),
-            generation: 8,
+            generation: Generation::MIN.saturating_add(7),
         };
         let endpoint = format!("http://{address}/v1/handoff/activate");
         assert_eq!(

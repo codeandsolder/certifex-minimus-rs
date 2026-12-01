@@ -7,6 +7,10 @@ use rcgen::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Positive, monotonically increasing certificate generation. Zero is not a
+/// valid on-wire or persisted certificate generation.
+pub type Generation = std::num::NonZeroU64;
+
 pub const MAX_NODE_ID_BYTES: usize = 128;
 pub const MAX_HOSTNAMES: usize = 100;
 pub const MAX_CSR_PEM_BYTES: usize = 64 * 1024;
@@ -92,12 +96,12 @@ pub struct NodeRegistration {
     pub tailscale_ip: IpAddr,
     pub hostnames: Vec<String>,
     pub csr_pem: String,
-    pub installed_generation: Option<u64>,
+    pub installed_generation: Option<Generation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertificateBundle {
-    pub generation: u64,
+    pub generation: Generation,
     pub hostnames: Vec<String>,
     pub certificate_chain_pem: String,
 }
@@ -123,7 +127,7 @@ impl RegistrationResponse {
     /// Returns an installation instruction when the node lacks the current
     /// generation, otherwise an explicit unchanged response.
     #[must_use = "the returned action must be sent to the node"]
-    pub fn reconcile(certificate: &CertificateBundle, installed: Option<u64>) -> Self {
+    pub fn reconcile(certificate: &CertificateBundle, installed: Option<Generation>) -> Self {
         if installed == Some(certificate.generation) {
             Self::Unchanged
         } else {
@@ -139,7 +143,7 @@ pub struct HandoffActivationRequest {
     pub offer_id: String,
     pub node_id: String,
     pub tailscale_ip: IpAddr,
-    pub generation: u64,
+    pub generation: Generation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,6 +709,19 @@ mod tests {
     }
 
     #[test]
+    fn generation_is_positive_and_cannot_wrap() -> Result<(), serde_json::Error> {
+        assert!(serde_json::from_str::<Generation>("0").is_err());
+        let first = serde_json::from_str::<Generation>("1")?;
+        assert_eq!(first, Generation::MIN);
+        assert_eq!(Generation::MAX.checked_add(1), None);
+        assert_eq!(
+            serde_json::to_string(&Generation::MAX)?,
+            u64::MAX.to_string()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn registration_response_disallows_impossible_actions() -> Result<(), serde_json::Error> {
         for invalid in [
             r#"{"certificate":null}"#,
@@ -714,7 +731,7 @@ mod tests {
             assert!(serde_json::from_str::<RegistrationResponse>(invalid).is_err());
         }
         let certificate = CertificateBundle {
-            generation: 7,
+            generation: Generation::MIN.saturating_add(6),
             hostnames: vec!["service.example.com".to_owned()],
             certificate_chain_pem: "certificate".to_owned(),
         };
@@ -764,7 +781,7 @@ mod tests {
             tailscale_ip: std::net::IpAddr::from([100, 118, 45, 4]),
             hostnames: Vec::new(),
             csr_pem: identity.csr_pem(&[])?,
-            installed_generation: Some(17),
+            installed_generation: Some(Generation::MIN.saturating_add(16)),
         };
 
         registration.validate()?;

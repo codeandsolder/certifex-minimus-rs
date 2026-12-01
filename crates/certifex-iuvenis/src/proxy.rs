@@ -1,3 +1,4 @@
+use certifex_core::Generation;
 use std::{
     collections::BTreeMap,
     convert::Infallible,
@@ -87,7 +88,7 @@ pub enum ProxyError {
 
 pub struct ActiveTls {
     acceptor: Arc<SslAcceptor>,
-    generation: u64,
+    generation: Generation,
 }
 
 #[derive(Clone)]
@@ -261,7 +262,7 @@ impl ProxyState {
     ///
     /// # Errors
     /// Returns an error if the TLS state lock is poisoned.
-    pub fn installed_generation(&self) -> Result<Option<u64>, ProxyError> {
+    pub fn installed_generation(&self) -> Result<Option<Generation>, ProxyError> {
         Ok(self
             .tls
             .read()
@@ -685,18 +686,24 @@ mod tests {
             rcgen::CertificateParams::new(vec!["example.com".to_owned()])?.self_signed(&key)?;
         let key_pem = key.serialize_pem();
         let mut bundle = CertificateBundle {
-            generation: 7,
+            generation: Generation::MIN.saturating_add(6),
             hostnames: vec!["example.com".to_owned()],
             certificate_chain_pem: certificate.pem(),
         };
         let proxy = ProxyState::new(Telemetry::new(None, "test", &cleanup)?);
         proxy.activate_tls(ProxyState::prepare_tls(&bundle, &key_pem)?)?;
-        assert_eq!(proxy.installed_generation()?, Some(7));
+        assert_eq!(
+            proxy.installed_generation()?,
+            Some(Generation::MIN.saturating_add(6))
+        );
 
-        bundle.generation = 8;
+        bundle.generation = Generation::MIN.saturating_add(7);
         bundle.certificate_chain_pem = "invalid".to_owned();
         assert!(ProxyState::prepare_tls(&bundle, &key_pem).is_err());
-        assert_eq!(proxy.installed_generation()?, Some(7));
+        assert_eq!(
+            proxy.installed_generation()?,
+            Some(Generation::MIN.saturating_add(6))
+        );
         proxy.clear_tls()?;
         assert_eq!(proxy.installed_generation()?, None);
         Ok(())

@@ -1,3 +1,4 @@
+use certifex_core::Generation;
 mod certificate;
 mod proxy;
 mod registrar;
@@ -323,7 +324,7 @@ async fn reconcile(
     })
     .await??;
     proxy.telemetry().certificate_installed(generation);
-    info!(node_id = %config.node_id, generation, "validated, installed, and activated certificate generation");
+    info!(node_id = %config.node_id, %generation, "validated, installed, and activated certificate generation");
     if let Some(offer_id) = offer_id {
         client
             .activate_handoff(
@@ -336,7 +337,7 @@ async fn reconcile(
                 },
             )
             .await?;
-        info!(node_id = %config.node_id, generation, "hostname handoff committed after destination certificate activation");
+        info!(node_id = %config.node_id, %generation, "hostname handoff committed after destination certificate activation");
     }
     Ok(())
 }
@@ -582,13 +583,13 @@ mod tests {
         fs::write(cleanup.join("certificate-generation"), b"3")?;
         assert!(read_certificate(&cleanup)?.is_none());
         let mut bundle = CertificateBundle {
-            generation: 7,
+            generation: Generation::MIN.saturating_add(6),
             hostnames: vec!["example.com".to_owned()],
             certificate_chain_pem: "certificate seven".to_owned(),
         };
         install_certificate(&cleanup, &bundle)?;
         assert_eq!(read_certificate(&cleanup)?, Some(bundle.clone()));
-        bundle.generation = 8;
+        bundle.generation = Generation::MIN.saturating_add(7);
         bundle.certificate_chain_pem = "certificate eight".to_owned();
         // An interrupted write cannot change the active record.
         fs::write(
@@ -596,7 +597,7 @@ mod tests {
             b"partial",
         )?;
         assert_eq!(
-            read_certificate(&cleanup)?.map(|record| record.generation),
+            read_certificate(&cleanup)?.map(|record| record.generation.get()),
             Some(7)
         );
         install_certificate(&cleanup, &bundle)?;

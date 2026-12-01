@@ -1,3 +1,4 @@
+use certifex_core::Generation;
 mod acme;
 mod cloudflare;
 mod handoff;
@@ -176,13 +177,15 @@ enum ControllerError {
     )]
     HandoffActivationGenerationMismatch {
         offer_id: String,
-        expected: u64,
-        actual: u64,
+        expected: Generation,
+        actual: Generation,
     },
     #[error("node `{0}` has an approved hostname handoff awaiting activation")]
     HandoffTargetBusy(String),
     #[error("node `{0}` has a durable mutation awaiting completion")]
     PendingMutation(String),
+    #[error("invalid persisted handoff `{0}`")]
+    InvalidHandoff(String),
     #[error("invalid persisted mutation for node `{0}`")]
     InvalidMutation(String),
     #[error("certificate generation counter is exhausted")]
@@ -226,6 +229,7 @@ impl ControllerError {
             Self::PendingMutation(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::GenerationExhausted
             | Self::InvalidMutation(_)
+            | Self::InvalidHandoff(_)
             | Self::Identity(_)
             | Self::Io(_)
             | Self::Json(_)
@@ -640,7 +644,7 @@ impl Controller {
                 )
                 .await
             }
-            None => self.issue_bundle(registration, 1, None).await,
+            None => self.issue_bundle(registration, Generation::MIN, None).await,
         }
     }
 
@@ -748,13 +752,13 @@ impl Controller {
     async fn issue_bundle(
         &self,
         registration: &NodeRegistration,
-        generation: u64,
+        generation: Generation,
         replaces_certificate_chain_pem: Option<&str>,
     ) -> Result<(CertificateBundle, Option<RenewalSchedule>), ControllerError> {
         info!(
             node_id = %registration.node_id,
             names = registration.hostnames.len(),
-            generation,
+            %generation,
             "issuing certificate"
         );
         let certificate_chain_pem = self
@@ -978,10 +982,10 @@ mod tests {
                 tailscale_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
                 hostnames: names.clone(),
                 csr_pem: identity.csr_pem(&names)?,
-                installed_generation: Some(7),
+                installed_generation: Some(Generation::MIN.saturating_add(6)),
             },
             certificate: CertificateBundle {
-                generation: 7,
+                generation: Generation::MIN.saturating_add(6),
                 hostnames: names,
                 certificate_chain_pem: "certificate".to_owned(),
             },
