@@ -9,7 +9,7 @@ repository.workspace = true
 [dependencies]
 bytes = "1.12.1"
 certifex-core = { version = "0.1.0", path = "../certifex-core" }
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "1391d090c776b8a22c8e28c4febedc016e5c8c20" }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "534d22b41d8dce0331d035b7c7e3ac2415f5d178" }
 clap = { version = "4.6.7", features = ["derive"] }
 fastrand = "2.5.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
