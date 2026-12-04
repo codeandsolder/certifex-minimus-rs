@@ -320,7 +320,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=3f9f4c249bd40431edaa76cd204944f55980f324)",
+ "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=7af97862659d43d34728c95261b2d38edf3d49ea)",
  "x509-parser",
 ]
 
@@ -2175,7 +2175,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 [[package]]
 name = "wreq"
 version = "0.16.1"
-source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=3f9f4c249bd40431edaa76cd204944f55980f324#3f9f4c249bd40431edaa76cd204944f55980f324"
+source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=7af97862659d43d34728c95261b2d38edf3d49ea#7af97862659d43d34728c95261b2d38edf3d49ea"
 dependencies = [
  "base64 0.23.1",
  "btls",
