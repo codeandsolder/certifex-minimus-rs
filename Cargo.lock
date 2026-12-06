@@ -320,7 +320,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "wreq",
+ "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=253bc74c96d8820149d5de1ec529962c1192c83c)",
  "x509-parser",
 ]
 
@@ -1027,7 +1027,7 @@ dependencies = [
  "flate2",
  "tokio",
  "tracing",
- "wreq",
+ "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=cc33cee69212e1f7034b2b1b4753e905204941c6)",
 ]
 
 [[package]]
@@ -2175,7 +2175,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 [[package]]
 name = "wreq"
 version = "0.16.1"
-source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=cc33cee69212e1f7034b2b1b4753e905204941c6#cc33cee69212e1f7034b2b1b4753e905204941c6"
+source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=253bc74c96d8820149d5de1ec529962c1192c83c#253bc74c96d8820149d5de1ec529962c1192c83c"
 dependencies = [
  "base64 0.23.1",
  "btls",
@@ -2193,10 +2193,38 @@ dependencies = [
  "netty",
  "percent-encoding",
  "pin-project-lite",
- "rustls-native-certs",
  "serde",
  "serde_html_form",
  "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-btls",
+ "tower",
+ "url",
+ "webpki-root-certs",
+]
+
+[[package]]
+name = "wreq"
+version = "0.16.1"
+source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=cc33cee69212e1f7034b2b1b4753e905204941c6#cc33cee69212e1f7034b2b1b4753e905204941c6"
+dependencies = [
+ "base64 0.23.1",
+ "btls",
+ "btls-sys",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httparse",
+ "ipnet",
+ "libc",
+ "lru",
+ "netty",
+ "percent-encoding",
+ "pin-project-lite",
+ "rustls-native-certs",
  "socket2",
  "system-configuration",
  "tokio",
