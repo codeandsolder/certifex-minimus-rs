@@ -9,7 +9,7 @@ repository.workspace = true
 [dependencies]
 axum = "0.8.9"
 certifex-core = { version = "0.1.0", path = "../certifex-core" }
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "a37e3ae437cf02939d1d48f27ba30fe7fa6a1511" }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "92b98ddbea158d3acb62d84a5db27d88df464fd1" }
 clap = { version = "4.6.7", features = ["derive"] }
 fastrand = "2.5.0"
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "time", "x509-parser"] }
