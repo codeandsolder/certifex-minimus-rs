@@ -320,7 +320,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=88a08085b8998f668bbe262f26db6b8ecdb9488a)",
+ "wreq",
  "x509-parser",
 ]
 
@@ -1021,13 +1021,13 @@ dependencies = [
 [[package]]
 name = "lurkmoar"
 version = "0.1.0"
-source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=14bc923c3203388779ba6ab76e04c321207304e0#14bc923c3203388779ba6ab76e04c321207304e0"
+source = "git+https://github.com/codeandsolder/lurkmoar-rs?rev=6c26fb6a96efd2200d33314fd592c55595150a33#6c26fb6a96efd2200d33314fd592c55595150a33"
 dependencies = [
  "bytes",
  "flate2",
  "tokio",
  "tracing",
- "wreq 0.16.1 (git+https://github.com/codeandsolder/wreq-exp.git?rev=8d7dd65e442f1c09f4d924a6b51462b410bbf525)",
+ "wreq",
 ]
 
 [[package]]
@@ -2193,37 +2193,10 @@ dependencies = [
  "netty",
  "percent-encoding",
  "pin-project-lite",
+ "rustls-native-certs",
  "serde",
  "serde_html_form",
  "serde_json",
- "socket2",
- "tokio",
- "tokio-btls",
- "tower",
- "url",
- "webpki-root-certs",
-]
-
-[[package]]
-name = "wreq"
-version = "0.16.1"
-source = "git+https://github.com/codeandsolder/wreq-exp.git?rev=8d7dd65e442f1c09f4d924a6b51462b410bbf525#8d7dd65e442f1c09f4d924a6b51462b410bbf525"
-dependencies = [
- "base64 0.23.1",
- "btls",
- "btls-sys",
- "bytes",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "ipnet",
- "libc",
- "lru",
- "netty",
- "percent-encoding",
- "pin-project-lite",
- "rustls-native-certs",
  "socket2",
  "system-configuration",
  "tokio",
