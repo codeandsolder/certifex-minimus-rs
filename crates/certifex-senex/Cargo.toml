@@ -9,12 +9,12 @@ repository.workspace = true
 [dependencies]
 axum = "0.8.9"
 certifex-core = { version = "0.1.0", path = "../certifex-core" }
-lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", rev = "6772ab1a04320cada5eae072e80a55567c798e09" }
+lurkmoar = { git = "https://github.com/codeandsolder/lurkmoar-rs", branch = "main" }
 clap = { version = "4.6.7", features = ["derive"] }
 fastrand = "2.5.0"
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "time", "x509-parser"] }
 pem = "4.0.0"
-wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", rev = "367060a452ce57328ddb36435d97478d53f31946", features = ["json", "query"] }
+wreq = { git = "https://github.com/codeandsolder/wreq-exp.git", branch = "main", features = ["json", "query"] }
 bytes = "1"
 http = "1"
 rustls-pki-types = "1.15.1"
