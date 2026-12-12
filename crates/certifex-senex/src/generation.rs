@@ -12,6 +12,7 @@ pub struct GenerationLedger {
     directory: PathBuf,
 }
 
+#[derive(Clone, Copy)]
 pub enum GenerationRequest {
     New { committed: Option<Generation> },
     Reuse { committed: Generation },

@@ -156,6 +156,8 @@ async fn wire_get_and_head_stream_a_regular_file() -> Result<(), BoxError> {
         Ok::<_, BoxError>(())
     })
     .await??;
+    drop(fixture);
+    drop(directory);
     Ok(())
 }
 
