@@ -77,7 +77,10 @@ impl CertificateIo for FakeCa {
 }
 
 impl CertificateAuthority for FakeCa {
-    fn cleanup_challenges(&self, _registration: &NodeRegistration) -> std::future::Ready<()> {
+    fn cleanup_challenges(
+        &self,
+        _registration: &NodeRegistration,
+    ) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
 
@@ -85,7 +88,7 @@ impl CertificateAuthority for FakeCa {
         &self,
         _chain: &str,
         _previous: Option<&RenewalSchedule>,
-    ) -> std::future::Ready<Result<RenewalSchedule, ControllerError>> {
+    ) -> impl Future<Output = Result<RenewalSchedule, ControllerError>> + Send {
         std::future::ready(Ok(RenewalSchedule {
             renew_after: if self.renew_due.swap(false, Ordering::SeqCst) {
                 0

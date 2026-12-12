@@ -108,12 +108,10 @@ async fn read_closed(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
 
 #[tokio::test]
 async fn wire_get_and_head_stream_a_regular_file() -> Result<(), BoxError> {
-    let directory = std::env::temp_dir().join(format!("certifex-wire-{:016x}", fastrand::u64(..)));
-    fs::create_dir(&directory).await?;
-    let cleanup = std::mem::DropGuard::new(directory, |path| {
-        let _ = std::fs::remove_dir_all(path);
-    });
-    let path = cleanup.join("inventory.json");
+    let directory = tempfile::Builder::new()
+        .prefix("certifex-wire-")
+        .tempdir()?;
+    let path = directory.path().join("inventory.json");
     let contents = b"example inventory".repeat(8192);
     fs::write(&path, &contents).await?;
     let config = serde_json::from_value::<NodeConfig>(serde_json::json!({
@@ -219,3 +217,7 @@ async fn upgraded_transports_are_bidirectional_and_close_with_proxy() -> Result<
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[path = "resource_probe.rs"]
+mod resource_probe;
