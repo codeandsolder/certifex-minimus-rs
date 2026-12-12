@@ -19,8 +19,6 @@ impl ProxyFixture {
         listener: TcpListener,
         handshake_timeout: Duration,
     ) -> Result<Self, BoxError> {
-        let proxy = ProxyState::new(Telemetry::default());
-        proxy.set_routes(config)?;
         let key = rcgen::KeyPair::generate()?;
         let certificate =
             rcgen::CertificateParams::new(config.hostnames().to_vec())?.self_signed(&key)?;
@@ -29,7 +27,6 @@ impl ProxyFixture {
             hostnames: config.hostnames().to_vec(),
             certificate_chain_pem: certificate.pem(),
         };
-        proxy.activate_tls(ProxyState::prepare_tls(&bundle, &key.serialize_pem())?)?;
         let mut connector = SslConnector::builder(SslMethod::tls())?;
         connector
             .cert_store_mut()?
@@ -37,7 +34,13 @@ impl ProxyFixture {
         connector.set_alpn_protos(b"\x08http/1.1")?;
         let mut server = JoinSet::new();
         let address = listener.local_addr()?;
-        server.spawn(async move { proxy.serve_listener(listener, handshake_timeout).await });
+        let task = {
+            let proxy = ProxyState::new(Telemetry::default());
+            proxy.set_routes(config)?;
+            proxy.activate_tls(ProxyState::prepare_tls(&bundle, &key.serialize_pem())?)?;
+            async move { proxy.serve_listener(listener, handshake_timeout).await }
+        };
+        server.spawn(task);
         Ok(Self {
             server,
             address,

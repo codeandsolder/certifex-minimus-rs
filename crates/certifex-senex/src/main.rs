@@ -285,35 +285,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Duration::from_secs(args.dns_propagation_seconds),
     )
     .await?;
-    let controller = Arc::new(
-        Controller::load(
-            domain,
-            registrar_name,
-            args.state_dir,
-            cloudflare,
-            issuer,
-            telemetry,
+    let (app, renewal) = {
+        let controller = Arc::new(
+            Controller::load(
+                domain,
+                registrar_name,
+                args.state_dir,
+                cloudflare,
+                issuer,
+                telemetry,
+            )
+            .await?,
+        );
+        let app = Router::new()
+            .route("/healthz", get(health))
+            .route(
+                "/v2/register",
+                post(register).layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
+            )
+            .merge(handoff::routes())
+            .with_state(AppState {
+                controller: controller.clone(),
+            });
+        // Both root services own their controller reference.
+        (
+            app,
+            renewal_loop(
+                controller,
+                Duration::from_secs(args.renewal_check_seconds.max(1)),
+            ),
         )
-        .await?,
-    );
-    let app = Router::new()
-        .route("/healthz", get(health))
-        .route(
-            "/v2/register",
-            post(register).layer(DefaultBodyLimit::max(MAX_REGISTRATION_BODY_BYTES)),
-        )
-        .merge(handoff::routes())
-        .with_state(AppState {
-            controller: controller.clone(),
-        });
+    };
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     info!(listen = %args.listen, "certifex-senex listening");
     // Neither root service may silently disappear. The maintenance future
     // shares the HTTP server's lifetime; a panic propagates to main.
-    let renewal = renewal_loop(
-        controller,
-        Duration::from_secs(args.renewal_check_seconds.max(1)),
-    );
     tokio::select! {
         result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => result.map_err(Into::into),
         () = renewal => {
