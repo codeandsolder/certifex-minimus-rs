@@ -328,7 +328,7 @@ async fn advance(
     io.remove(mutation.node_id()).await
 }
 
-impl Controller {
+impl<D: super::DnsProvider, A: super::CertificateAuthority> Controller<D, A> {
     fn mutation_path(&self, node_id: &str) -> PathBuf {
         self.mutations_dir
             .join(format!("{}.json", encoded_node_id(node_id)))
@@ -451,14 +451,13 @@ impl Controller {
     }
 }
 
-impl CertificateIo for Controller {
+impl<D: super::DnsProvider, A: super::CertificateAuthority> CertificateIo for Controller<D, A> {
     async fn begin_order(
         &self,
         registration: &NodeRegistration,
         replacement: Option<&str>,
     ) -> Result<String, ControllerError> {
-        let order = self.issuer.begin_order(registration, replacement).await?;
-        Ok(order.url().to_owned())
+        self.issuer.begin_order(registration, replacement).await
     }
 
     async fn finish_order(
@@ -466,22 +465,18 @@ impl CertificateIo for Controller {
         registration: &NodeRegistration,
         url: &str,
     ) -> Result<String, ControllerError> {
-        let mut order = self.issuer.resume_order(url).await?;
-        Ok(self.issuer.finish_order(registration, &mut order).await?)
+        self.issuer.finish_order(registration, url).await
     }
 
     async fn renewal_schedule(
         &self,
         certificate: &CertificateBundle,
     ) -> Result<RenewalSchedule, ControllerError> {
-        Ok(self
-            .issuer
-            .renewal_schedule(&certificate.certificate_chain_pem, None)
-            .await?)
+        self.issuer.renewal_schedule(certificate).await
     }
 }
 
-impl MutationIo for Controller {
+impl<D: super::DnsProvider, A: super::CertificateAuthority> MutationIo for Controller<D, A> {
     async fn save(&self, mutation: &PendingMutation) -> Result<(), ControllerError> {
         durable_replace(
             &self.mutation_path(mutation.node_id()),
@@ -492,11 +487,11 @@ impl MutationIo for Controller {
     }
 
     async fn ensure_a(&self, name: &str, ip: IpAddr) -> Result<(), ControllerError> {
-        Ok(self.cloudflare.ensure_a(name, ip).await?)
+        self.dns.ensure_a(name, ip).await
     }
 
     async fn delete_a(&self, name: &str) -> Result<(), ControllerError> {
-        Ok(self.cloudflare.delete_owned_a(name).await?)
+        self.dns.delete_a(name).await
     }
 
     async fn publish(&self, node: StoredNode) -> Result<(), ControllerError> {

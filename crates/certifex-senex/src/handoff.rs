@@ -225,7 +225,7 @@ impl<I: HandoffIssuanceIo> CertificateJournal<I> for StoredHandoff {
     }
 }
 
-impl HandoffIssuanceIo for Controller {
+impl<D: super::DnsProvider, A: super::CertificateAuthority> HandoffIssuanceIo for Controller<D, A> {
     async fn save_handoff(&self, handoff: &StoredHandoff) -> Result<(), ControllerError> {
         self.persist_handoff(handoff).await?;
         self.handoffs
@@ -396,7 +396,7 @@ fn controller_status(error: &ControllerError) -> (StatusCode, String) {
     (status, error.to_string())
 }
 
-impl Controller {
+impl<D: super::DnsProvider, A: super::CertificateAuthority> Controller<D, A> {
     pub(super) async fn offer_handoff(
         &self,
         mut registration: NodeRegistration,
@@ -1100,7 +1100,7 @@ async fn execute_commit(
     io.remove_journal(&handoff.id).await
 }
 
-impl CommitIo for Controller {
+impl<D: super::DnsProvider, A: super::CertificateAuthority> CommitIo for Controller<D, A> {
     async fn write_node(&self, node: &StoredNode) -> Result<(), ControllerError> {
         self.persist_node(node).await
     }
@@ -1127,11 +1127,11 @@ impl CommitIo for Controller {
     }
 
     async fn ensure_a(&self, name: &str, ip: std::net::IpAddr) -> Result<(), ControllerError> {
-        Ok(self.cloudflare.ensure_a(name, ip).await?)
+        self.dns.ensure_a(name, ip).await
     }
 
     async fn delete_a(&self, name: &str) -> Result<(), ControllerError> {
-        Ok(self.cloudflare.delete_owned_a(name).await?)
+        self.dns.delete_a(name).await
     }
 
     async fn remove_journal(&self, id: &str) -> Result<(), ControllerError> {

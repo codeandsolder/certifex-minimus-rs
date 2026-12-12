@@ -2,6 +2,7 @@ mod acme;
 mod cloudflare;
 mod handoff;
 mod mutation;
+mod providers;
 mod telemetry;
 
 use std::{
@@ -30,6 +31,7 @@ use certifex_core::{
 use clap::Parser;
 use cloudflare::{Cloudflare, CloudflareError};
 use mutation::{PendingMutation, RegistrationAdmission};
+use providers::{CertificateAuthority, DnsProvider};
 use serde::{Deserialize, Serialize};
 use telemetry::Telemetry;
 use thiserror::Error;
@@ -96,12 +98,12 @@ struct AppState {
     controller: Arc<Controller>,
 }
 
-struct Controller {
+struct Controller<D = Cloudflare, A = AcmeIssuer> {
     domain: String,
     registrar_hostname: String,
     telemetry: Telemetry,
-    cloudflare: Cloudflare,
-    issuer: AcmeIssuer,
+    dns: D,
+    issuer: A,
     nodes_dir: PathBuf,
     mutations_dir: PathBuf,
     nodes: RwLock<BTreeMap<String, StoredNode>>,
@@ -475,13 +477,13 @@ async fn register(
     .map_err(|error| (error.status(), error.to_string()))
 }
 
-impl Controller {
+impl<D: DnsProvider, A: CertificateAuthority> Controller<D, A> {
     async fn load(
         domain: String,
         registrar_hostname: String,
         state_dir: PathBuf,
-        cloudflare: Cloudflare,
-        issuer: AcmeIssuer,
+        dns: D,
+        issuer: A,
         telemetry: Telemetry,
     ) -> Result<Self, ControllerError> {
         let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -490,6 +492,7 @@ impl Controller {
         let mutations_dir = state_dir.join("mutations");
         fs::create_dir_all(&nodes_dir).await?;
         fs::create_dir_all(&mutations_dir).await?;
+        fs::create_dir_all(&handoffs_dir).await?;
         fs::File::open(&state_dir).await?.sync_all().await?;
         let mut nodes = BTreeMap::new();
         let mut entries = fs::read_dir(&nodes_dir).await?;
@@ -508,7 +511,7 @@ impl Controller {
             domain,
             registrar_hostname,
             telemetry,
-            cloudflare,
+            dns,
             issuer,
             nodes_dir,
             mutations_dir,
@@ -628,7 +631,7 @@ impl Controller {
         {
             stored.renewal = Some(
                 self.issuer
-                    .renewal_schedule(
+                    .refresh_schedule(
                         &stored.certificate.certificate_chain_pem,
                         stored.renewal.as_ref(),
                     )
@@ -1027,3 +1030,6 @@ mod tests {
         assert!(parse_cloudflare_token_json("not-json", "test").is_err());
     }
 }
+
+#[cfg(test)]
+mod controller_tests;
