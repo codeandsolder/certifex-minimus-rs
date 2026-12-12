@@ -314,6 +314,7 @@ async fn reconcile(
         .into());
     }
     let generation = certificate.generation;
+    let certificate_sha256 = certificate.chain_sha256();
     let state_dir = args.state_dir.clone();
     let tls_proxy = proxy.clone();
     tokio::task::spawn_blocking(move || {
@@ -335,6 +336,7 @@ async fn reconcile(
                     node_id: config.node_id().to_owned().try_into()?,
                     tailscale_ip: tailscale_ip.try_into()?,
                     generation,
+                    certificate_sha256,
                 },
             )
             .await?;

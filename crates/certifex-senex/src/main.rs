@@ -186,6 +186,8 @@ enum ControllerError {
         expected: Generation,
         actual: Generation,
     },
+    #[error("handoff `{0}` activation acknowledges a different certificate chain")]
+    HandoffActivationCertificateMismatch(String),
     #[error("node `{0}` has an approved hostname handoff awaiting activation")]
     HandoffTargetBusy(String),
     #[error("node `{0}` has a durable mutation awaiting completion")]
@@ -227,7 +229,8 @@ impl ControllerError {
             | Self::HandoffTargetBusy(_)
             | Self::HandoffNotPrepared(_)
             | Self::HandoffActivationTargetMismatch { .. }
-            | Self::HandoffActivationGenerationMismatch { .. } => StatusCode::CONFLICT,
+            | Self::HandoffActivationGenerationMismatch { .. }
+            | Self::HandoffActivationCertificateMismatch(_) => StatusCode::CONFLICT,
             Self::Cloudflare(_) | Self::Acme(_) => StatusCode::BAD_GATEWAY,
             Self::PendingMutation(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::GenerationExhausted
@@ -585,55 +588,6 @@ impl Controller {
         Ok(response)
     }
 
-    async fn certificate_for_registration(
-        &self,
-        registration: &NodeRegistration,
-        previous: Option<&StoredNode>,
-    ) -> Result<(CertificateBundle, Option<RenewalSchedule>), ControllerError> {
-        let same_key =
-            previous.is_some_and(|previous| previous.registration.same_key(registration));
-        match previous {
-            Some(previous)
-                if previous.certificate.hostnames == registration.hostnames() && same_key =>
-            {
-                let mut renewal = previous.renewal.clone();
-                let now = unix_now();
-                if renewal
-                    .as_ref()
-                    .is_none_or(|schedule| schedule.ari_refresh_due(now))
-                {
-                    renewal = Some(
-                        self.issuer
-                            .renewal_schedule(
-                                &previous.certificate.certificate_chain_pem,
-                                renewal.as_ref(),
-                            )
-                            .await?,
-                    );
-                }
-                // Registration is a reconciliation path, not the renewal scheduler.
-                // Retrying a due renewal here couples the node retry cadence (30s by default)
-                // to ACME issuance and can hammer the CA after a terminal/rate-limit error.
-                // The registrar's maintenance loop owns renewal attempts.
-                Ok((previous.certificate.clone(), renewal))
-            }
-            Some(previous) => {
-                let replacement = replacement_chain(previous, registration);
-                self.issue_bundle(
-                    registration,
-                    previous
-                        .certificate
-                        .generation
-                        .checked_add(1)
-                        .ok_or(ControllerError::GenerationExhausted)?,
-                    replacement,
-                )
-                .await
-            }
-            None => self.issue_bundle(registration, Generation::MIN, None).await,
-        }
-    }
-
     async fn maintain_renewals(&self) {
         let _serial = self.reconcile.lock().await;
         if let Err(error) = self.recover_before_mutation().await {
@@ -653,7 +607,10 @@ impl Controller {
         let Some(mut stored) = self.nodes.read().await.get(node_id).cloned() else {
             return Ok(());
         };
-        if stored.registration.hostnames().is_empty() || !stored.released_hostnames.is_empty() {
+        if stored.registration.hostnames().is_empty()
+            || !stored.released_hostnames.is_empty()
+            || self.has_ready_handoff_target(node_id).await
+        {
             return Ok(());
         }
         if self
@@ -728,38 +685,6 @@ impl Controller {
         }
         drop(nodes);
         Ok(())
-    }
-
-    async fn issue_bundle(
-        &self,
-        registration: &NodeRegistration,
-        generation: Generation,
-        replaces_certificate_chain_pem: Option<&str>,
-    ) -> Result<(CertificateBundle, Option<RenewalSchedule>), ControllerError> {
-        info!(
-            node_id = %registration.node_id(),
-            names = registration.hostnames().len(),
-            %generation,
-            "issuing certificate"
-        );
-        let certificate_chain_pem = self
-            .issuer
-            .issue(registration, replaces_certificate_chain_pem)
-            .await?;
-        let renewal = Some(
-            self.issuer
-                .renewal_schedule(&certificate_chain_pem, None)
-                .await?,
-        );
-        self.telemetry.certificate_issued();
-        Ok((
-            CertificateBundle {
-                generation,
-                hostnames: registration.hostnames().to_vec(),
-                certificate_chain_pem,
-            },
-            renewal,
-        ))
     }
 
     async fn persist_node(&self, node: &StoredNode) -> Result<(), ControllerError> {

@@ -166,25 +166,6 @@ impl AcmeIssuer {
         })
     }
 
-    /// Issues a certificate for exactly the DNS names already signed into the node CSR.
-    ///
-    /// When `replaces_certificate_chain_pem` is supplied, Certifex marks the new ACME order as
-    /// replacing that certificate when the CA supports ARI.
-    ///
-    /// # Errors
-    /// Returns an error when ACME authorization, DNS provisioning, CSR finalization, or
-    /// certificate retrieval fails.
-    pub async fn issue(
-        &self,
-        registration: &NodeRegistration,
-        replaces_certificate_chain_pem: Option<&str>,
-    ) -> Result<String, AcmeError> {
-        let mut order = self
-            .begin_order(registration, replaces_certificate_chain_pem)
-            .await?;
-        self.finish_order(registration, &mut order).await
-    }
-
     pub(super) async fn begin_order(
         &self,
         registration: &NodeRegistration,

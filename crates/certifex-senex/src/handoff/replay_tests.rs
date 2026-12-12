@@ -55,7 +55,9 @@ impl FaultIo {
             );
             effect(&mut state)?;
             state.steps += 1;
-            if state.steps == state.fail_after {
+            let fail = state.steps == state.fail_after;
+            drop(state);
+            if fail {
                 return Err(io::Error::other("simulated lost effect response").into());
             }
             Ok(())
@@ -151,8 +153,14 @@ fn stored(registration: NodeRegistration) -> StoredNode {
     }
 }
 
-#[tokio::test]
-async fn every_committing_handoff_prefix_replays_without_losing_names() -> Result<(), TestError> {
+struct ReplayFixture {
+    handoff: StoredHandoff,
+    nodes: BTreeMap<String, StoredNode>,
+    dns: BTreeMap<String, IpAddr>,
+    expected_dns: BTreeMap<String, IpAddr>,
+}
+
+fn replay_fixture() -> Result<ReplayFixture, TestError> {
     let target_key = NodeIdentity::generate()?;
     let target_ip = IpAddr::from([100, 64, 0, 1]);
     let first_ip = IpAddr::from([100, 64, 0, 2]);
@@ -231,6 +239,22 @@ async fn every_committing_handoff_prefix_replays_without_losing_names() -> Resul
         ("first.example.com".to_owned(), first_ip),
         ("released.example.com".to_owned(), second_ip),
     ]);
+    Ok(ReplayFixture {
+        handoff,
+        nodes,
+        dns,
+        expected_dns,
+    })
+}
+
+#[tokio::test]
+async fn every_committing_handoff_prefix_replays_without_losing_names() -> Result<(), TestError> {
+    let ReplayFixture {
+        handoff,
+        nodes,
+        dns,
+        expected_dns,
+    } = replay_fixture()?;
     let durable_nodes = nodes
         .iter()
         .map(|(id, node)| Ok((id.clone(), serde_json::to_vec(node)?)))
@@ -281,5 +305,30 @@ async fn every_committing_handoff_prefix_replays_without_losing_names() -> Resul
         assert!(!recovered["second"].owns_hostname("b.example.com"));
         assert!(recovered["second"].owns_hostname("released.example.com"));
     }
+    Ok(())
+}
+
+#[test]
+fn activation_rejects_another_chain_at_the_same_generation() -> Result<(), TestError> {
+    let ReplayFixture { mut handoff, .. } = replay_fixture()?;
+    let certificate = &handoff
+        .prepared()
+        .ok_or_else(|| io::Error::other("missing fixture certificate"))?
+        .certificate;
+    let activation = HandoffActivationRequest {
+        offer_id: handoff.id.clone(),
+        node_id: handoff.target.node_id().to_owned().try_into()?,
+        tailscale_ip: handoff.target.tailscale_ip().try_into()?,
+        generation: certificate.generation,
+        certificate_sha256: certificate.chain_sha256(),
+    };
+    handoff.validate_activation(&activation)?;
+    if let HandoffPhase::Committing { bundle, .. } = &mut handoff.phase {
+        bundle.certificate.certificate_chain_pem = "different certificate".to_owned();
+    }
+    assert!(matches!(
+        handoff.validate_activation(&activation),
+        Err(ControllerError::HandoffActivationCertificateMismatch(_))
+    ));
     Ok(())
 }

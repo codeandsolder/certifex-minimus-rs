@@ -19,7 +19,12 @@ use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tracing::{info, warn};
 
-use crate::acme::RenewalSchedule;
+use crate::{
+    acme::RenewalSchedule,
+    mutation::{
+        CertificateIo, CertificateJournal, Phase, advance_certificate, new_certificate_phase,
+    },
+};
 
 use super::{
     AppState, Controller, ControllerError, StoredNode, complete_mutation, durable_replace, unix_now,
@@ -38,8 +43,8 @@ pub struct StoredHandoff {
 }
 
 /// Approval progress, a reserved target, a prepared certificate and an
-/// irrevocable commit are distinct persisted states. Only the last two
-/// carry certificate material, and only the first carries partial approvals.
+/// irrevocable commit are distinct persisted states. Issuance records the
+/// resumable ACME order before a certificate can be offered for activation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum HandoffPhase {
@@ -47,6 +52,9 @@ enum HandoffPhase {
         approvals: BTreeSet<String>,
     },
     Approved,
+    Issuing {
+        issuance: Phase,
+    },
     Prepared {
         bundle: PreparedHandoff,
     },
@@ -88,7 +96,9 @@ impl StoredHandoff {
             HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle, .. } => {
                 Some(bundle)
             }
-            HandoffPhase::AwaitingApprovals { .. } | HandoffPhase::Approved => None,
+            HandoffPhase::AwaitingApprovals { .. }
+            | HandoffPhase::Approved
+            | HandoffPhase::Issuing { .. } => None,
         }
     }
 
@@ -129,10 +139,39 @@ impl StoredHandoff {
                         .all(|source| self.sources.contains_key(source))
             }
             HandoffPhase::Approved => true,
+            HandoffPhase::Issuing { issuance } => match issuance {
+                Phase::NeedCertificate { .. } => !self.target.hostnames().is_empty(),
+                Phase::Issued { certificate } | Phase::Prepared { certificate, .. } => {
+                    certificate.hostnames == self.target.hostnames()
+                }
+            },
             HandoffPhase::Prepared { bundle } | HandoffPhase::Committing { bundle, .. } => {
                 bundle.certificate.hostnames == self.target.hostnames()
             }
         }
+    }
+
+    fn validate_activation(
+        &self,
+        activation: &HandoffActivationRequest,
+    ) -> Result<(), ControllerError> {
+        let certificate = &self
+            .prepared()
+            .ok_or_else(|| ControllerError::HandoffNotPrepared(self.id.clone()))?
+            .certificate;
+        if certificate.generation != activation.generation {
+            return Err(ControllerError::HandoffActivationGenerationMismatch {
+                offer_id: self.id.clone(),
+                expected: certificate.generation,
+                actual: activation.generation,
+            });
+        }
+        if certificate.chain_sha256() != activation.certificate_sha256 {
+            return Err(ControllerError::HandoffActivationCertificateMismatch(
+                self.id.clone(),
+            ));
+        }
+        Ok(())
     }
 
     fn moved_hostnames(&self) -> Vec<String> {
@@ -155,11 +194,81 @@ impl StoredHandoff {
     }
 }
 
+trait HandoffIssuanceIo: CertificateIo {
+    fn save_handoff(
+        &self,
+        handoff: &StoredHandoff,
+    ) -> impl std::future::Future<Output = Result<(), ControllerError>> + Send;
+}
+
+impl<I: HandoffIssuanceIo> CertificateJournal<I> for StoredHandoff {
+    fn registration(&self) -> &NodeRegistration {
+        &self.target
+    }
+
+    fn phase(&self) -> Result<&Phase, ControllerError> {
+        match &self.phase {
+            HandoffPhase::Issuing { issuance } => Ok(issuance),
+            _ => Err(ControllerError::InvalidHandoff(self.id.clone())),
+        }
+    }
+
+    fn phase_mut(&mut self) -> Result<&mut Phase, ControllerError> {
+        match &mut self.phase {
+            HandoffPhase::Issuing { issuance } => Ok(issuance),
+            _ => Err(ControllerError::InvalidHandoff(self.id.clone())),
+        }
+    }
+
+    async fn save(&self, io: &I) -> Result<(), ControllerError> {
+        io.save_handoff(self).await
+    }
+}
+
+impl HandoffIssuanceIo for Controller {
+    async fn save_handoff(&self, handoff: &StoredHandoff) -> Result<(), ControllerError> {
+        self.persist_handoff(handoff).await?;
+        self.handoffs
+            .write()
+            .await
+            .insert(handoff.id.clone(), handoff.clone());
+        Ok(())
+    }
+}
+
+async fn prepare_certificate<I: HandoffIssuanceIo>(
+    io: &I,
+    handoff: &mut StoredHandoff,
+) -> Result<(), ControllerError> {
+    advance_certificate(io, handoff).await?;
+    // Only the durable prepared phase may be returned to the destination.
+    let HandoffPhase::Issuing {
+        issuance: Phase::Prepared {
+            certificate,
+            renewal,
+        },
+    } = handoff.phase
+    else {
+        return Err(ControllerError::InvalidHandoff(handoff.id.clone()));
+    };
+    handoff.phase = HandoffPhase::Prepared {
+        bundle: PreparedHandoff {
+            certificate,
+            renewal,
+        },
+    };
+    handoff.updated_at = unix_now();
+    handoff.save(io).await
+}
+
 pub async fn load_handoffs(
     directory: &Path,
 ) -> Result<BTreeMap<String, StoredHandoff>, ControllerError> {
     fs::create_dir_all(directory).await?;
+    // Settle an ambiguous previous rename/unlink before reading the journal.
+    fs::File::open(directory).await?.sync_all().await?;
     let now = unix_now();
+    let mut removed = false;
     let mut result = BTreeMap::new();
     let mut entries = fs::read_dir(directory).await?;
     while let Some(entry) = entries.next_entry().await? {
@@ -174,9 +283,13 @@ pub async fn load_handoffs(
         }
         if handoff.expired(now) {
             fs::remove_file(entry.path()).await?;
+            removed = true;
             continue;
         }
         result.insert(handoff.id.clone(), handoff);
+    }
+    if removed {
+        fs::File::open(directory).await?.sync_all().await?;
     }
     Ok(result)
 }
@@ -375,57 +488,8 @@ impl Controller {
         self.reject_pending_mutations(&handoff.target).await?;
         self.validate_registration_scope(&approval.source).await?;
         let source_id = approval.source.node_id();
-        let names = handoff
-            .sources
-            .get(source_id)
-            .ok_or_else(|| ControllerError::HandoffApprovalNotSource(source_id.to_owned()))?;
-        let source = self
-            .nodes
-            .read()
-            .await
-            .get(source_id)
-            .cloned()
-            .ok_or_else(|| ControllerError::HandoffApprovalNotSource(source_id.to_owned()))?;
-        if source.registration.tailscale_ip() != approval.source.tailscale_ip() {
-            return Err(ControllerError::HandoffApprovalAddressMismatch {
-                node_id: source_id.to_owned(),
-                expected: source.registration.tailscale_ip(),
-                actual: approval.source.tailscale_ip(),
-            });
-        }
-        for name in names {
-            if !source.owns_hostname(name) || !approval.source.hostnames().contains(name) {
-                return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
-            }
-        }
-        if let Some(name) = approval
-            .source
-            .hostnames()
-            .iter()
-            .filter(|name| handoff.target.hostnames().contains(name))
-            .find(|name| !names.contains(name))
-        {
-            return Err(ControllerError::HandoffReserved {
-                name: name.clone(),
-                node_id: handoff.target.node_id().to_owned(),
-            });
-        }
-
-        // An already reserved destination may still approve another handoff,
-        // but cannot promise to serve names it is about to relinquish.
-        {
-            let handoffs = self.handoffs.read().await;
-            if handoffs.values().any(|pending| {
-                pending.ready()
-                    && !pending.expired(unix_now())
-                    && pending.target.node_id() == source_id
-                    && names
-                        .iter()
-                        .any(|name| !pending.target.hostnames().contains(name))
-            }) {
-                return Err(ControllerError::HandoffTargetBusy(source_id.to_owned()));
-            }
-        }
+        self.validate_approval_source(&handoff, &approval.source)
+            .await?;
         handoff.approve(source_id);
         if handoff.ready() {
             let previous = self
@@ -468,6 +532,65 @@ impl Controller {
         })
     }
 
+    async fn validate_approval_source(
+        &self,
+        handoff: &StoredHandoff,
+        registration: &NodeRegistration,
+    ) -> Result<(), ControllerError> {
+        let source_id = registration.node_id();
+        let names = handoff
+            .sources
+            .get(source_id)
+            .ok_or_else(|| ControllerError::HandoffApprovalNotSource(source_id.to_owned()))?;
+        let source = self
+            .nodes
+            .read()
+            .await
+            .get(source_id)
+            .cloned()
+            .ok_or_else(|| ControllerError::HandoffApprovalNotSource(source_id.to_owned()))?;
+        if source.registration.tailscale_ip() != registration.tailscale_ip() {
+            return Err(ControllerError::HandoffApprovalAddressMismatch {
+                node_id: source_id.to_owned(),
+                expected: source.registration.tailscale_ip(),
+                actual: registration.tailscale_ip(),
+            });
+        }
+        for name in names {
+            if !source.owns_hostname(name) || !registration.hostnames().contains(name) {
+                return Err(ControllerError::HandoffOwnershipChanged(name.clone()));
+            }
+        }
+        if let Some(name) = registration
+            .hostnames()
+            .iter()
+            .filter(|name| handoff.target.hostnames().contains(name))
+            .find(|name| !names.contains(name))
+        {
+            return Err(ControllerError::HandoffReserved {
+                name: name.clone(),
+                node_id: handoff.target.node_id().to_owned(),
+            });
+        }
+
+        // An already reserved destination may still approve another handoff,
+        // but cannot promise to serve names it is about to relinquish.
+        {
+            let handoffs = self.handoffs.read().await;
+            if handoffs.values().any(|pending| {
+                pending.ready()
+                    && !pending.expired(unix_now())
+                    && pending.target.node_id() == source_id
+                    && names
+                        .iter()
+                        .any(|name| !pending.target.hostnames().contains(name))
+            }) {
+                return Err(ControllerError::HandoffTargetBusy(source_id.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn reconcile_handoff(
         &self,
         registration: &NodeRegistration,
@@ -506,21 +629,41 @@ impl Controller {
         if matches!(handoff.phase, HandoffPhase::Approved) {
             self.validate_handoff_sources(&handoff).await?;
             let previous = self.nodes.read().await.get(registration.node_id()).cloned();
-            let (certificate, renewal) = self
-                .certificate_for_registration(registration, previous.as_ref())
-                .await?;
-            handoff.phase = HandoffPhase::Prepared {
-                bundle: PreparedHandoff {
-                    certificate,
-                    renewal,
-                },
+            let issuance = if let Some(previous) = &previous
+                && previous.certificate.hostnames == registration.hostnames()
+                && previous.registration.same_key(registration)
+            {
+                Phase::Prepared {
+                    certificate: previous.certificate.clone(),
+                    renewal: previous.renewal.clone(),
+                }
+            } else {
+                new_certificate_phase(
+                    previous.as_ref(),
+                    previous
+                        .as_ref()
+                        .and_then(|node| super::replacement_chain(node, registration)),
+                )?
             };
-            handoff.updated_at = unix_now();
-            self.persist_handoff(&handoff).await?;
-            self.handoffs
-                .write()
+            handoff.phase = HandoffPhase::Issuing { issuance };
+            handoff.save(self).await?;
+        }
+        if matches!(handoff.phase, HandoffPhase::Issuing { .. }) {
+            self.validate_handoff_sources(&handoff).await?;
+            prepare_certificate(self, &mut handoff).await?;
+            let certificate = &handoff
+                .prepared()
+                .ok_or_else(|| ControllerError::InvalidHandoff(handoff.id.clone()))?
+                .certificate;
+            if self
+                .nodes
+                .read()
                 .await
-                .insert(handoff.id.clone(), handoff.clone());
+                .get(registration.node_id())
+                .is_none_or(|previous| previous.certificate.generation != certificate.generation)
+            {
+                self.telemetry.certificate_issued();
+            }
         }
 
         let prepared = handoff
@@ -562,18 +705,7 @@ impl Controller {
                 node_id: activation.node_id.as_str().to_owned(),
             });
         }
-        let expected = handoff
-            .prepared()
-            .ok_or_else(|| ControllerError::HandoffNotPrepared(handoff.id.clone()))?
-            .certificate
-            .generation;
-        if expected != activation.generation {
-            return Err(ControllerError::HandoffActivationGenerationMismatch {
-                offer_id: handoff.id,
-                expected,
-                actual: activation.generation,
-            });
-        }
+        handoff.validate_activation(activation)?;
 
         let mut handoff = handoff;
         if let HandoffPhase::Prepared { bundle } = &handoff.phase {
@@ -766,6 +898,10 @@ impl Controller {
         &self,
         except: Option<&str>,
     ) -> Result<(), ControllerError> {
+        // The disk journal is authoritative even when a request was cancelled
+        // after rename but before the in-memory state was published.
+        let reloaded = load_handoffs(&self.handoffs_dir).await?;
+        *self.handoffs.write().await = reloaded;
         let pending = self
             .handoffs
             .read()
@@ -1041,6 +1177,9 @@ fn handoff_target_matches(handoff: &StoredHandoff, registration: &NodeRegistrati
 mod replay_tests;
 
 #[cfg(test)]
+mod issuance_tests;
+
+#[cfg(test)]
 mod tests {
     use certifex_core::Generation;
     use std::{collections::BTreeMap, net::IpAddr};
@@ -1288,7 +1427,10 @@ mod tests {
         };
         // Restart after the new target snapshot was published: recomputation
         // has lost the old ownership, while the journal still has the plan.
-        assert!(replaced.dropped_owned_names(&handoff.target).is_empty());
+        assert_eq!(
+            replaced.dropped_owned_names(&handoff.target),
+            Vec::<String>::new()
+        );
         let restored: StoredHandoff = serde_json::from_slice(&persisted)?;
         assert!(restored.validate());
         assert!(
