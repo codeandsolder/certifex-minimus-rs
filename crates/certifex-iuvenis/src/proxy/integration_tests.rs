@@ -38,7 +38,9 @@ impl ProxyFixture {
             let proxy = ProxyState::new(Telemetry::default());
             proxy.set_routes(config)?;
             proxy.activate_tls(ProxyState::prepare_tls(&bundle, &key.serialize_pem())?)?;
-            async move { proxy.serve_listener(listener, handshake_timeout).await }
+            let owned = proxy.clone();
+            drop(proxy);
+            async move { owned.serve_listener(listener, handshake_timeout).await }
         };
         server.spawn(task);
         Ok(Self {
