@@ -145,7 +145,7 @@ impl StoredNode {
 }
 
 #[derive(Debug, Error)]
-enum ControllerError {
+pub enum ControllerError {
     #[error("hostname `{0}` is not below the configured domain")]
     OutsideDomain(String),
     #[error("hostname `{0}` is reserved for the Certifex registrar")]

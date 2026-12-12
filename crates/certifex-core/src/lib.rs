@@ -246,7 +246,7 @@ pub struct CertificateBundle {
 impl CertificateBundle {
     /// Hash of the exact issued PEM chain. An activation acknowledges the
     /// chain that was actually installed, even when generations coincide.
-    #[must_use]
+    #[must_use = "the digest binds activation to the installed certificate chain"]
     pub fn chain_sha256(&self) -> [u8; 32] {
         let digest =
             ring::digest::digest(&ring::digest::SHA256, self.certificate_chain_pem.as_bytes());
