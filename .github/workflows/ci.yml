@@ -19,7 +19,7 @@ jobs:
         cargo fmt --all -- --check
         cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
         cargo test --locked --workspace --all-features --release
-        cargo test --locked -p certifex-iuvenis --release proxy_resource_probe -- --ignored --nocapture --test-threads=1
+        cargo test --locked --workspace --all-features --release proxy_resource_probe -- --ignored --nocapture --test-threads=1
       test-suites: |
         [{"name":"workspace-debug","cargo":["--locked","--workspace","--all-features"],"doctests":["--locked","-p","certifex-core","--all-features"]}]
 

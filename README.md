@@ -222,4 +222,33 @@ The proxy path has been exercised on a real Tailscale node with:
 - a real `101 Switching Protocols` upgraded byte stream tunneled in both directions;
 - hot certificate state loading and recovery from an intentionally mismatched persisted key/certificate.
 
-CI runs stable Rust checks/tests plus the repository's `rust-skills2` strict nightly policy.
+CI runs the workspace's pinned Rust toolchain, strict policy, instrumented
+debug tests (including LLVM coverage artifacts), release regression tests and
+an isolated Linux release resource probe.
+
+### Resource baseline
+
+Reproduce the loopback probe on Linux with:
+
+```sh
+cargo test --locked --workspace --all-features --release proxy_resource_probe -- --ignored --nocapture --test-threads=1
+```
+
+[Baseline run (2026-12-12)](https://github.com/codeandsolder/certifex-minimus-rs/actions/runs/49025208538),
+with 128 simultaneous connections per workload:
+
+| Workload | Process RSS (KiB) | Open descriptors |
+| --- | ---: | ---: |
+| No connections | 10,304 | 11 |
+| Stalled TLS handshake | 13,328 | 267 |
+| Idle established TLS | 14,364 | 267 |
+| TCP tunnel | 20,416 | 523 |
+
+The process includes both endpoints; the proxy itself needs one descriptor
+per frontend connection and a second for each live TCP tunnel. The probe
+checks that the descriptor count returns to baseline after each workload.
+RSS includes allocator retention and is not an upper bound: a busy tunnel can
+touch both 64 KiB relay buffers, in addition to TLS, HTTP and kernel socket
+state. Budget for those buffers and the process's descriptor limit separately.
+Do not infer a production-wide connection cap from this idle loopback sample.
+Use the same probe when changing transport buffering or task ownership.
