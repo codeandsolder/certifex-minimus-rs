@@ -98,19 +98,16 @@ impl CertificateAuthority for FakeCa {
 }
 
 struct Fixture {
-    directory: PathBuf,
+    directory: tempfile::TempDir,
     dns: FakeDns,
     ca: FakeCa,
 }
 
 impl Fixture {
     fn new() -> io::Result<Self> {
-        let directory = std::env::temp_dir().join(format!(
-            "certifex-controller-{:016x}-{:016x}",
-            fastrand::u64(..),
-            fastrand::u64(..)
-        ));
-        std::fs::create_dir(&directory)?;
+        let directory = tempfile::Builder::new()
+            .prefix("certifex-controller-")
+            .tempdir()?;
         Ok(Self {
             directory,
             dns: FakeDns::default(),
@@ -122,18 +119,12 @@ impl Fixture {
         Controller::load(
             "example.com".to_owned(),
             "registrar.example.com".to_owned(),
-            self.directory.clone(),
+            self.directory.path().to_path_buf(),
             self.dns.clone(),
             self.ca.clone(),
             Telemetry::default(),
         )
         .await
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
     }
 }
 

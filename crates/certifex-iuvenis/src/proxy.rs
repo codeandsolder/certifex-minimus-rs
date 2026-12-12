@@ -670,14 +670,10 @@ mod tests {
 
     #[test]
     fn failed_tls_reload_preserves_active_generation() -> Result<(), Box<dyn std::error::Error>> {
-        let directory = std::env::temp_dir().join(format!(
-            "certifex-active-generation-{:016x}",
-            fastrand::u64(..)
-        ));
-        std::fs::create_dir(&directory)?;
-        let cleanup = std::mem::DropGuard::new(directory, |path| {
-            let _ = std::fs::remove_dir_all(path);
-        });
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-active-generation-")
+            .tempdir()?;
+        let cleanup = temporary.path();
         let key = rcgen::KeyPair::generate()?;
         let certificate =
             rcgen::CertificateParams::new(vec!["example.com".to_owned()])?.self_signed(&key)?;
@@ -687,7 +683,7 @@ mod tests {
             hostnames: vec!["example.com".to_owned()],
             certificate_chain_pem: certificate.pem(),
         };
-        let proxy = ProxyState::new(Telemetry::new(None, "test", &cleanup)?);
+        let proxy = ProxyState::new(Telemetry::new(None, "test", cleanup)?);
         proxy.activate_tls(ProxyState::prepare_tls(&bundle, &key_pem)?)?;
         assert_eq!(
             proxy.installed_generation()?,
@@ -801,12 +797,10 @@ mod tests {
     #[tokio::test]
     async fn fanout_file_get_streams_and_head_has_no_body() -> Result<(), Box<dyn std::error::Error>>
     {
-        let directory =
-            std::env::temp_dir().join(format!("certifex-fanout-file-{:016x}", fastrand::u64(..)));
-        fs::create_dir(&directory).await?;
-        let cleanup = std::mem::DropGuard::new(directory, |path| {
-            let _ = std::fs::remove_dir_all(path);
-        });
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-fanout-file-")
+            .tempdir()?;
+        let cleanup = temporary.path();
         let path = cleanup.join("inventory.json");
         let contents = b"example inventory".repeat(8192);
         fs::write(&path, &contents).await?;
@@ -838,7 +832,7 @@ mod tests {
                 .is_empty()
         );
 
-        let invalid = file_response(&Method::GET, &cleanup, "example.com", "/inventory.json").await;
+        let invalid = file_response(&Method::GET, cleanup, "example.com", "/inventory.json").await;
         assert_eq!(invalid.status(), StatusCode::BAD_GATEWAY);
         Ok(())
     }

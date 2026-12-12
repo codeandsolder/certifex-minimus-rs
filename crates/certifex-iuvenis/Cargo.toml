@@ -37,4 +37,6 @@ x509-parser = "0.18.1"
 workspace = true
 
 [dev-dependencies]
+loom = "0.7.2"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+tempfile = "3.27.0"

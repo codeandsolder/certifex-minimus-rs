@@ -535,7 +535,6 @@ impl<D: super::DnsProvider, A: super::CertificateAuthority> MutationIo for Contr
 mod tests {
     use std::{
         collections::BTreeMap,
-        mem::DropGuard,
         sync::{
             Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -724,16 +723,12 @@ mod tests {
         // Prefix zero is the uninterrupted reference. Every other prefix
         // loses the result *after* the external/durable effect has occurred.
         for fail_after in 0..=expected_steps {
-            let directory = std::env::temp_dir().join(format!(
-                "certifex-mutation-prefix-{:016x}",
-                fastrand::u64(..)
-            ));
-            fs::create_dir(&directory).await?;
-            let cleanup = DropGuard::new(directory, |path: PathBuf| {
-                let _ = std::fs::remove_dir_all(path);
-            });
+            let temporary = tempfile::Builder::new()
+                .prefix("certifex-mutation-prefix-")
+                .tempdir()?;
+            let cleanup = temporary.path();
             let io = FaultIo {
-                directory: (*cleanup).clone(),
+                directory: cleanup.to_path_buf(),
                 state: Mutex::new(ExternalState {
                     dns: old
                         .registration

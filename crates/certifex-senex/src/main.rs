@@ -943,33 +943,31 @@ mod tests {
 
     #[tokio::test]
     async fn durable_replace_replaces_state_without_leaving_temp_files() -> io::Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "certifex-registrar-state-{:016x}",
-            fastrand::u64(..)
-        ));
-        fs::create_dir_all(&directory).await?;
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-registrar-state-")
+            .tempdir()?;
+        let directory = temporary.path();
         let path = directory.join("node.json");
 
         durable_replace(&path, b"one").await?;
         durable_replace(&path, b"two").await?;
         assert_eq!(fs::read(&path).await?, b"two");
-        let mut entries = fs::read_dir(&directory).await?;
+        let mut entries = fs::read_dir(directory).await?;
         let mut count = 0;
         while entries.next_entry().await?.is_some() {
             count += 1;
         }
         assert_eq!(count, 1);
 
-        fs::remove_dir_all(directory).await
+        Ok(())
     }
 
     #[tokio::test]
     async fn cancelled_durable_replace_removes_temporary_file() -> io::Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "certifex-registrar-cancel-{:016x}",
-            fastrand::u64(..)
-        ));
-        fs::create_dir_all(&directory).await?;
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-registrar-cancel-")
+            .tempdir()?;
+        let directory = temporary.path();
         let path = directory.join("node.json");
 
         // The first poll creates the temp file before it starts async writing.
@@ -979,14 +977,8 @@ mod tests {
         drop(future);
 
         assert!(!path.exists());
-        assert!(
-            fs::read_dir(&directory)
-                .await?
-                .next_entry()
-                .await?
-                .is_none()
-        );
-        fs::remove_dir_all(directory).await
+        assert!(fs::read_dir(directory).await?.next_entry().await?.is_none());
+        Ok(())
     }
 
     #[test]
