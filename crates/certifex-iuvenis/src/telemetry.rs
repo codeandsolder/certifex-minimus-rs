@@ -15,6 +15,32 @@ use tracing::warn;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const HTTP_STATUS_CLASSES: usize = 5;
 
+// Use identical publication operations for production atomics and the
+// weak-memory model. A release RMW from every producer extends the release
+// sequence acquired by the consumer, even when the flag was already set.
+trait PublicationFlag {
+    fn mark(&self);
+    fn take(&self) -> bool;
+}
+
+macro_rules! impl_publication_flag {
+    ($atomic:ty) => {
+        impl PublicationFlag for $atomic {
+            fn mark(&self) {
+                self.fetch_or(true, Ordering::Release);
+            }
+
+            fn take(&self) -> bool {
+                self.swap(false, Ordering::AcqRel)
+            }
+        }
+    };
+}
+
+impl_publication_flag!(AtomicBool);
+#[cfg(test)]
+impl_publication_flag!(loom::sync::atomic::AtomicBool);
+
 #[derive(Clone, Default)]
 pub struct Telemetry {
     inner: Option<Arc<Inner>>,
@@ -141,11 +167,11 @@ impl Inner {
     fn mark_dirty(&self) {
         // Every producer must be in the release sequence observed by the
         // flush worker, including when another producer already set dirty.
-        self.metrics.dirty.fetch_or(true, Ordering::Release);
+        self.metrics.dirty.mark();
     }
 
     fn flush_if_dirty(&self) {
-        if !self.metrics.dirty.swap(false, Ordering::AcqRel) {
+        if !self.metrics.dirty.take() {
             return;
         }
         let text = match self.metrics.snapshot() {
@@ -298,6 +324,44 @@ fn escape_label_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_publication_never_loses_the_last_sample() {
+        use loom::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicU64},
+            },
+            thread,
+        };
+
+        loom::model(|| {
+            let state = Arc::new((AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0)));
+            let first = Arc::clone(&state);
+            let one = thread::spawn(move || {
+                first.1.fetch_add(1, Ordering::Relaxed);
+                first.0.mark();
+            });
+            let second = Arc::clone(&state);
+            let two = thread::spawn(move || {
+                second.2.fetch_add(1, Ordering::Relaxed);
+                second.0.mark();
+            });
+            let mut observed = if state.0.take() {
+                state.1.load(Ordering::Relaxed) + state.2.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            assert!(one.join().is_ok());
+            assert!(two.join().is_ok());
+            // If the consumer's first snapshot missed either completed
+            // producer, a second snapshot must be pending.
+            if state.0.take() {
+                observed = state.1.load(Ordering::Relaxed) + state.2.load(Ordering::Relaxed);
+            }
+            assert_eq!(observed, 2);
+        });
+    }
 
     #[test]
     fn disabled_telemetry_is_a_noop() {

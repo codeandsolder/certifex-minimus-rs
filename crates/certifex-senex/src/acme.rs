@@ -166,25 +166,6 @@ impl AcmeIssuer {
         })
     }
 
-    /// Issues a certificate for exactly the DNS names already signed into the node CSR.
-    ///
-    /// When `replaces_certificate_chain_pem` is supplied, Certifex marks the new ACME order as
-    /// replacing that certificate when the CA supports ARI.
-    ///
-    /// # Errors
-    /// Returns an error when ACME authorization, DNS provisioning, CSR finalization, or
-    /// certificate retrieval fails.
-    pub async fn issue(
-        &self,
-        registration: &NodeRegistration,
-        replaces_certificate_chain_pem: Option<&str>,
-    ) -> Result<String, AcmeError> {
-        let mut order = self
-            .begin_order(registration, replaces_certificate_chain_pem)
-            .await?;
-        self.finish_order(registration, &mut order).await
-    }
-
     pub(super) async fn begin_order(
         &self,
         registration: &NodeRegistration,
@@ -570,9 +551,10 @@ mod tests {
     #[tokio::test]
     async fn cancelled_secret_publish_removes_temporary_file()
     -> Result<(), Box<dyn std::error::Error>> {
-        let directory =
-            std::env::temp_dir().join(format!("certifex-secret-cancel-{:016x}", fastrand::u64(..)));
-        fs::create_dir_all(&directory).await?;
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-secret-cancel-")
+            .tempdir()?;
+        let directory = temporary.path();
         let path = directory.join("account.json");
         let value = serde_json::json!({"generation": 1});
 
@@ -582,14 +564,7 @@ mod tests {
         drop(future);
 
         assert!(!path.exists());
-        assert!(
-            fs::read_dir(&directory)
-                .await?
-                .next_entry()
-                .await?
-                .is_none()
-        );
-        fs::remove_dir_all(directory).await?;
+        assert!(fs::read_dir(directory).await?.next_entry().await?.is_none());
         Ok(())
     }
 
@@ -597,9 +572,10 @@ mod tests {
     #[tokio::test]
     async fn secret_publish_is_atomic_and_does_not_overwrite()
     -> Result<(), Box<dyn std::error::Error>> {
-        let directory =
-            std::env::temp_dir().join(format!("certifex-secret-test-{:016x}", fastrand::u64(..)));
-        fs::create_dir_all(&directory).await?;
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-secret-test-")
+            .tempdir()?;
+        let directory = temporary.path();
         let path = directory.join("account.json");
 
         write_secret_json(&path, &serde_json::json!({"generation": 1})).await?;
@@ -608,7 +584,6 @@ mod tests {
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).await?)?;
         assert_eq!(stored["generation"], 1);
 
-        fs::remove_dir_all(directory).await?;
         Ok(())
     }
 }

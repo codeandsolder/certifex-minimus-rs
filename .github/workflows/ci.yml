@@ -18,8 +18,10 @@ jobs:
       command: |
         cargo fmt --all -- --check
         cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-        cargo test --locked --workspace --all-features
         cargo test --locked --workspace --all-features --release
+        cargo test --locked --workspace --all-features --release proxy_resource_probe -- --ignored --nocapture --test-threads=1
+      test-suites: |
+        [{"name":"workspace-debug","cargo":["--locked","--workspace","--all-features"],"doctests":["--locked","-p","certifex-core","--all-features"]}]
 
   strict-rust:
     uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@a21636e450c930a1fe986d423e86a4b172edcc7f # main

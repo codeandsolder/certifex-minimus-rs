@@ -243,6 +243,19 @@ pub struct CertificateBundle {
     pub certificate_chain_pem: String,
 }
 
+impl CertificateBundle {
+    /// Hash of the exact issued PEM chain. An activation acknowledges the
+    /// chain that was actually installed, even when generations coincide.
+    #[must_use = "the digest binds activation to the installed certificate chain"]
+    pub fn chain_sha256(&self) -> [u8; 32] {
+        let digest =
+            ring::digest::digest(&ring::digest::SHA256, self.certificate_chain_pem.as_bytes());
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(digest.as_ref());
+        bytes
+    }
+}
+
 /// The registrar's complete instruction for the current reconciliation.
 /// A handoff always carries its certificate; its generation is the activation
 /// generation, so those two values cannot disagree.
@@ -281,6 +294,7 @@ pub struct HandoffActivationRequest {
     pub node_id: NodeId,
     pub tailscale_ip: TailscaleAddress,
     pub generation: Generation,
+    pub certificate_sha256: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -314,6 +314,7 @@ async fn reconcile(
         .into());
     }
     let generation = certificate.generation;
+    let certificate_sha256 = certificate.chain_sha256();
     let state_dir = args.state_dir.clone();
     let tls_proxy = proxy.clone();
     tokio::task::spawn_blocking(move || {
@@ -335,6 +336,7 @@ async fn reconcile(
                     node_id: config.node_id().to_owned().try_into()?,
                     tailscale_ip: tailscale_ip.try_into()?,
                     generation,
+                    certificate_sha256,
                 },
             )
             .await?;
@@ -555,38 +557,37 @@ mod tests {
 
     #[test]
     fn atomic_write_replaces_state_without_leaving_temp_files() -> io::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("certifex-node-state-{:016x}", fastrand::u64(..)));
-        fs::create_dir_all(&directory)?;
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-node-state-")
+            .tempdir()?;
+        let directory = temporary.path();
         let path = directory.join("state");
 
         atomic_write(&path, b"1")?;
         atomic_write(&path, b"2")?;
         assert_eq!(fs::read(&path)?, b"2");
-        assert_eq!(fs::read_dir(&directory)?.count(), 1);
+        assert_eq!(fs::read_dir(directory)?.count(), 1);
 
-        fs::remove_dir_all(directory)
+        Ok(())
     }
 
     #[test]
     fn certificate_generation_and_material_are_one_durable_record() -> io::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("certifex-bundle-{:016x}", fastrand::u64(..)));
-        fs::create_dir(&directory)?;
-        let cleanup = std::mem::DropGuard::new(directory, |path| {
-            let _ = fs::remove_dir_all(path);
-        });
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-bundle-")
+            .tempdir()?;
+        let cleanup = temporary.path();
         // Legacy split state is deliberately not trusted.
         fs::write(cleanup.join("certificate.pem"), b"old certificate")?;
         fs::write(cleanup.join("certificate-generation"), b"3")?;
-        assert!(read_certificate(&cleanup)?.is_none());
+        assert!(read_certificate(cleanup)?.is_none());
         let mut bundle = CertificateBundle {
             generation: Generation::MIN.saturating_add(6),
             hostnames: vec!["example.com".to_owned()],
             certificate_chain_pem: "certificate seven".to_owned(),
         };
-        install_certificate(&cleanup, &bundle)?;
-        assert_eq!(read_certificate(&cleanup)?, Some(bundle.clone()));
+        install_certificate(cleanup, &bundle)?;
+        assert_eq!(read_certificate(cleanup)?, Some(bundle.clone()));
         bundle.generation = Generation::MIN.saturating_add(7);
         bundle.certificate_chain_pem = "certificate eight".to_owned();
         // An interrupted write cannot change the active record.
@@ -595,45 +596,47 @@ mod tests {
             b"partial",
         )?;
         assert_eq!(
-            read_certificate(&cleanup)?.map(|record| record.generation.get()),
+            read_certificate(cleanup)?.map(|record| record.generation.get()),
             Some(7)
         );
-        install_certificate(&cleanup, &bundle)?;
-        assert_eq!(read_certificate(&cleanup)?, Some(bundle));
-        clear_certificate_state(&cleanup)?;
-        assert!(read_certificate(&cleanup)?.is_none());
+        install_certificate(cleanup, &bundle)?;
+        assert_eq!(read_certificate(cleanup)?, Some(bundle));
+        clear_certificate_state(cleanup)?;
+        assert!(read_certificate(cleanup)?.is_none());
         Ok(())
     }
 
     #[test]
     fn clearing_certificate_state_preserves_node_identity() -> io::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("certifex-node-clear-{:016x}", fastrand::u64(..)));
-        fs::create_dir_all(&directory)?;
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-node-clear-")
+            .tempdir()?;
+        let directory = temporary.path();
         fs::write(directory.join(CERTIFICATE_STATE_FILE), b"certificate")?;
         fs::write(directory.join("node-key.pem"), b"private-key")?;
 
-        clear_certificate_state(&directory)?;
+        clear_certificate_state(directory)?;
 
-        assert!(read_certificate(&directory)?.is_none());
+        assert!(read_certificate(directory)?.is_none());
         assert_eq!(fs::read(directory.join("node-key.pem"))?, b"private-key");
-        fs::remove_dir_all(directory)
+        Ok(())
     }
 
     #[cfg(unix)]
     #[test]
     fn private_key_publish_is_atomic_and_does_not_overwrite() -> io::Result<()> {
-        let directory =
-            std::env::temp_dir().join(format!("certifex-key-publish-{:016x}", fastrand::u64(..)));
-        fs::create_dir_all(&directory)?;
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-key-publish-")
+            .tempdir()?;
+        let directory = temporary.path();
         let path = directory.join("node-key.pem");
 
         write_private_key(&path, "first")?;
         assert!(write_private_key(&path, "second").is_err());
         assert_eq!(fs::read_to_string(&path)?, "first");
-        assert_eq!(fs::read_dir(&directory)?.count(), 1);
+        assert_eq!(fs::read_dir(directory)?.count(), 1);
 
-        fs::remove_dir_all(directory)
+        Ok(())
     }
 
     #[test]
@@ -676,3 +679,6 @@ mod tests {
         )));
     }
 }
+
+#[cfg(test)]
+mod parser_fuzz;
