@@ -347,10 +347,11 @@ mod tests {
                 second.2.fetch_add(1, Ordering::Relaxed);
                 second.0.mark();
             });
-            let mut observed = 0;
-            if state.0.take() {
-                observed = state.1.load(Ordering::Relaxed) + state.2.load(Ordering::Relaxed);
-            }
+            let mut observed = if state.0.take() {
+                state.1.load(Ordering::Relaxed) + state.2.load(Ordering::Relaxed)
+            } else {
+                0
+            };
             assert!(one.join().is_ok());
             assert!(two.join().is_ok());
             // If the consumer's first snapshot missed either completed

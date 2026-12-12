@@ -24,7 +24,7 @@ enum MutationKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
-pub(super) enum Phase {
+pub enum Phase {
     NeedCertificate {
         generation: Generation,
         replacement_chain: Option<String>,
@@ -156,7 +156,7 @@ impl PendingMutation {
     }
 }
 
-pub(super) fn new_certificate_phase(
+pub fn new_certificate_phase(
     previous: Option<&StoredNode>,
     replacement: Option<&str>,
 ) -> Result<Phase, ControllerError> {
@@ -174,7 +174,7 @@ pub(super) fn new_certificate_phase(
 
 // External effects are deliberately small and replayable. This boundary also
 // lets tests inject crashes after any successfully executed effect.
-pub(super) trait CertificateIo: Sync {
+pub trait CertificateIo: Sync {
     fn begin_order(
         &self,
         registration: &NodeRegistration,
@@ -209,7 +209,7 @@ trait MutationIo: CertificateIo {
 
 // Certificate issuance is shared by ordinary mutations and handoffs. The
 // caller owns its durable journal and the publication policy.
-pub(super) trait CertificateJournal<I: CertificateIo>: Sync {
+pub trait CertificateJournal<I: CertificateIo>: Sync {
     fn registration(&self) -> &NodeRegistration;
     fn phase(&self) -> Result<&Phase, ControllerError>;
     fn phase_mut(&mut self) -> Result<&mut Phase, ControllerError>;
@@ -234,7 +234,7 @@ impl<I: MutationIo> CertificateJournal<I> for PendingMutation {
     }
 }
 
-pub(super) async fn advance_certificate<I: CertificateIo>(
+pub async fn advance_certificate<I: CertificateIo>(
     io: &I,
     journal: &mut (impl CertificateJournal<I> + Send),
 ) -> Result<(), ControllerError> {

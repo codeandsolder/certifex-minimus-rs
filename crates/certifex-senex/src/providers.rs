@@ -11,7 +11,7 @@ use super::{
     mutation::CertificateIo,
 };
 
-pub(super) trait DnsProvider: Send + Sync {
+pub trait DnsProvider: Send + Sync {
     fn ensure_a(
         &self,
         name: &str,
@@ -30,7 +30,7 @@ impl DnsProvider for Cloudflare {
     }
 }
 
-pub(super) trait CertificateAuthority: CertificateIo + Send {
+pub trait CertificateAuthority: CertificateIo + Send {
     fn cleanup_challenges(
         &self,
         registration: &NodeRegistration,

@@ -77,14 +77,16 @@ impl CertificateIo for FakeCa {
 }
 
 impl CertificateAuthority for FakeCa {
-    async fn cleanup_challenges(&self, _registration: &NodeRegistration) {}
+    fn cleanup_challenges(&self, _registration: &NodeRegistration) -> std::future::Ready<()> {
+        std::future::ready(())
+    }
 
-    async fn refresh_schedule(
+    fn refresh_schedule(
         &self,
         _chain: &str,
         _previous: Option<&RenewalSchedule>,
-    ) -> Result<RenewalSchedule, ControllerError> {
-        Ok(RenewalSchedule {
+    ) -> std::future::Ready<Result<RenewalSchedule, ControllerError>> {
+        std::future::ready(Ok(RenewalSchedule {
             renew_after: if self.renew_due.swap(false, Ordering::SeqCst) {
                 0
             } else {
@@ -93,7 +95,7 @@ impl CertificateAuthority for FakeCa {
             ari_check_after: None,
             ari_window_start: None,
             ari_window_end: None,
-        })
+        }))
     }
 }
 
@@ -221,6 +223,7 @@ async fn handoff_restarts_after_ca_finalizes_and_after_dns_deletes() -> TestResu
     assert!(!nodes["source"].owns_hostname("move.example.com"));
     assert!(!nodes["target"].owns_hostname("drop.example.com"));
     drop(nodes);
+    drop(recovered);
     assert_eq!(fixture.ca.orders.lock().await.len(), 3);
     Ok(())
 }
@@ -245,6 +248,7 @@ async fn renewal_without_ari_survives_restart_and_keeps_dns() -> TestResult {
     else {
         return Err(io::Error::other("expected renewed certificate").into());
     };
+    drop(controller);
     assert_eq!(renewed.generation, first.generation.saturating_add(1));
     assert_ne!(renewed.certificate_chain_pem, first.certificate_chain_pem);
     assert_eq!(fixture.ca.orders.lock().await.len(), 2);
@@ -301,5 +305,6 @@ async fn ordinary_registration_recovery_respects_backoff_and_reservation() -> Te
             .await?
             .is_none()
     );
+    drop(controller);
     Ok(())
 }
