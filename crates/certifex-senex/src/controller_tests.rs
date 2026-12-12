@@ -311,3 +311,95 @@ async fn ordinary_registration_recovery_respects_backoff_and_reservation() -> Te
     drop(controller);
     Ok(())
 }
+
+async fn expired_preparation_reconciles_without_generation_rollback(
+    existing_target: bool,
+) -> TestResult {
+    let fixture = Fixture::new()?;
+    let controller = fixture.load().await?;
+    let source = registration(
+        &NodeIdentity::generate()?,
+        "source",
+        1,
+        &["move.example.com"],
+    )?;
+    let target_key = NodeIdentity::generate()?;
+    let mut previous = registration(&target_key, "target", 2, &["keep.example.com"])?;
+    controller.reconcile(source.clone()).await?;
+    let old = if existing_target {
+        let RegistrationResponse::Install { certificate } =
+            controller.reconcile(previous.clone()).await?
+        else {
+            return Err(io::Error::other("expected old certificate").into());
+        };
+        Some(certificate)
+    } else {
+        None
+    };
+    let target = registration(&target_key, "target", 2, &["move.example.com"])?;
+    let offer = controller.offer_handoff(target.clone()).await?;
+    assert!(
+        controller
+            .approve_handoff(&HandoffApproval {
+                offer_id: offer.offer_id,
+                source,
+            })
+            .await?
+            .ready
+    );
+    let RegistrationResponse::ActivateHandoff {
+        certificate: prepared,
+        ..
+    } = controller.reconcile(target).await?
+    else {
+        return Err(io::Error::other("expected prepared certificate").into());
+    };
+    // The destination installs the chain, but disappears before acknowledging.
+    // Expiration uses the same durable loader as normal restart/recovery.
+    previous.set_installed_generation(Some(prepared.generation));
+    assert!(
+        handoff::load_handoffs(&controller.handoffs_dir, i64::MAX)
+            .await?
+            .is_empty()
+    );
+    drop(controller);
+
+    let controller = fixture.load().await?;
+    let RegistrationResponse::Install {
+        certificate: recovered,
+    } = controller.reconcile(previous.clone()).await?
+    else {
+        return Err(io::Error::other("expected a fresh publication").into());
+    };
+    assert!(recovered.generation > prepared.generation);
+    assert_eq!(recovered.hostnames, previous.hostnames());
+    if let Some(old) = old {
+        assert_eq!(recovered.certificate_chain_pem, old.certificate_chain_pem);
+    }
+    // A previously issued chain can be reused without creating a CA order.
+    assert_eq!(fixture.ca.orders.lock().await.len(), 3);
+    previous.set_installed_generation(Some(recovered.generation));
+    assert_eq!(
+        controller.reconcile(previous).await?,
+        RegistrationResponse::Unchanged
+    );
+    drop(controller);
+    assert_eq!(
+        *fixture.dns.records.lock().await,
+        BTreeMap::from([
+            ("keep.example.com".to_owned(), IpAddr::from([100, 64, 0, 2])),
+            ("move.example.com".to_owned(), IpAddr::from([100, 64, 0, 1])),
+        ])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_handoff_does_not_roll_back_existing_target() -> TestResult {
+    expired_preparation_reconciles_without_generation_rollback(true).await
+}
+
+#[tokio::test]
+async fn expired_handoff_does_not_reuse_first_time_target_generation() -> TestResult {
+    expired_preparation_reconciles_without_generation_rollback(false).await
+}

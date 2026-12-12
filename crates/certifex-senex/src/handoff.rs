@@ -21,9 +21,7 @@ use tracing::{info, warn};
 
 use crate::{
     acme::RenewalSchedule,
-    mutation::{
-        CertificateIo, CertificateJournal, Phase, advance_certificate, new_certificate_phase,
-    },
+    mutation::{CertificateIo, CertificateJournal, Phase, advance_certificate},
 };
 
 use super::{
@@ -263,11 +261,11 @@ async fn prepare_certificate<I: HandoffIssuanceIo>(
 
 pub async fn load_handoffs(
     directory: &Path,
+    now: i64,
 ) -> Result<BTreeMap<String, StoredHandoff>, ControllerError> {
     fs::create_dir_all(directory).await?;
     // Settle an ambiguous previous rename/unlink before reading the journal.
     fs::File::open(directory).await?.sync_all().await?;
-    let now = unix_now();
     let mut removed = false;
     let mut result = BTreeMap::new();
     let mut entries = fs::read_dir(directory).await?;
@@ -629,22 +627,9 @@ impl<D: super::DnsProvider, A: super::CertificateAuthority> Controller<D, A> {
         if matches!(handoff.phase, HandoffPhase::Approved) {
             self.validate_handoff_sources(&handoff).await?;
             let previous = self.nodes.read().await.get(registration.node_id()).cloned();
-            let issuance = if let Some(previous) = &previous
-                && previous.certificate.hostnames == registration.hostnames()
-                && previous.registration.same_key(registration)
-            {
-                Phase::Prepared {
-                    certificate: previous.certificate.clone(),
-                    renewal: previous.renewal.clone(),
-                }
-            } else {
-                new_certificate_phase(
-                    previous.as_ref(),
-                    previous
-                        .as_ref()
-                        .and_then(|node| super::replacement_chain(node, registration)),
-                )?
-            };
+            let issuance = self
+                .certificate_phase(registration, previous.as_ref())
+                .await?;
             handoff.phase = HandoffPhase::Issuing { issuance };
             handoff.save(self).await?;
         }
@@ -660,7 +645,9 @@ impl<D: super::DnsProvider, A: super::CertificateAuthority> Controller<D, A> {
                 .read()
                 .await
                 .get(registration.node_id())
-                .is_none_or(|previous| previous.certificate.generation != certificate.generation)
+                .is_none_or(|previous| {
+                    previous.certificate.chain_sha256() != certificate.chain_sha256()
+                })
             {
                 self.telemetry.certificate_issued();
             }
@@ -900,7 +887,7 @@ impl<D: super::DnsProvider, A: super::CertificateAuthority> Controller<D, A> {
     ) -> Result<(), ControllerError> {
         // The disk journal is authoritative even when a request was cancelled
         // after rename but before the in-memory state was published.
-        let reloaded = load_handoffs(&self.handoffs_dir).await?;
+        let reloaded = load_handoffs(&self.handoffs_dir, unix_now()).await?;
         *self.handoffs.write().await = reloaded;
         let pending = self
             .handoffs

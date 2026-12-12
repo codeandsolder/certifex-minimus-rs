@@ -132,7 +132,7 @@ fn approved_issuance() -> Result<StoredHandoff, TestError> {
         target,
         sources: BTreeMap::from([("source".to_owned(), names)]),
         phase: HandoffPhase::Issuing {
-            issuance: new_certificate_phase(None, None)?,
+            issuance: crate::mutation::new_certificate_phase(Generation::MIN, None),
         },
         updated_at: unix_now(),
     })

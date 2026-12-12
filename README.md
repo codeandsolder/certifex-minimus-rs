@@ -118,8 +118,12 @@ Handoff journals use explicit awaiting-approvals, approved, issuing, prepared an
 committing phases. Issuing persists the ACME order URL before finalization and
 the certificate chain before requesting renewal metadata. Recovery resumes
 the recorded order rather than creating a second finalized order. Activation
-requires the digest of the exact chain, even if a stale chain has the same
-generation. Upgrade Senex and Iuvenis together for this wire contract. Before upgrading a registrar from the earlier boolean/optional
+requires the digest of the exact chain. A durable per-node generation
+ledger reserves each new generation before issuance, including handoff
+preparation; abandoned or expired transactions cannot recycle generations.
+If an earlier committed chain is still usable after a prepared handoff
+expires, it is republished under a higher generation without a new ACME
+order. Upgrade Senex and Iuvenis together for this wire contract. Before upgrading a registrar from the earlier boolean/optional
 handoff format, finish or explicitly abandon inactive offers with the old version
 and verify that its handoffs directory contains no pending JSON records. Never
 discard a committing journal. The new registrar rejects the old journal shape

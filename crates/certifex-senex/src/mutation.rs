@@ -57,39 +57,28 @@ impl PendingMutation {
     pub(super) fn registration(
         registration: NodeRegistration,
         previous: Option<&StoredNode>,
-        reused: Option<(CertificateBundle, Option<RenewalSchedule>)>,
-    ) -> Result<Self, ControllerError> {
+        phase: Phase,
+    ) -> Self {
         let remove_names =
             previous.map_or_else(Vec::new, |node| node.dropped_owned_names(&registration));
-        let phase = if let Some((certificate, renewal)) = reused {
-            Phase::Prepared {
-                certificate,
-                renewal,
-            }
-        } else {
-            new_certificate_phase(
-                previous,
-                previous.and_then(|node| super::replacement_chain(node, &registration)),
-            )?
-        };
-        Ok(Self {
+        Self {
             registration,
             kind: MutationKind::Registration { remove_names },
             phase,
             retry_after: 0,
-        })
+        }
     }
 
-    pub(super) fn renewal(previous: &StoredNode) -> Result<Self, ControllerError> {
-        Ok(Self {
+    pub(super) fn renewal(previous: &StoredNode, generation: Generation) -> Self {
+        Self {
             registration: previous.registration.clone(),
             kind: MutationKind::Renewal,
             phase: new_certificate_phase(
-                Some(previous),
+                generation,
                 Some(&previous.certificate.certificate_chain_pem),
-            )?,
+            ),
             retry_after: 0,
-        })
+        }
     }
 
     const fn node_id(&self) -> &str {
@@ -119,6 +108,9 @@ impl PendingMutation {
             && let Some(node) = current
             && node.registration.hostnames() == desired.hostnames()
             && node.registration.tailscale_ip() == desired.tailscale_ip()
+            && desired
+                .installed_generation()
+                .is_none_or(|generation| generation <= node.certificate.generation)
         {
             return Ok(RegistrationAdmission::Serve(
                 RegistrationResponse::reconcile(&node.certificate, desired.installed_generation()),
@@ -156,20 +148,12 @@ impl PendingMutation {
     }
 }
 
-pub fn new_certificate_phase(
-    previous: Option<&StoredNode>,
-    replacement: Option<&str>,
-) -> Result<Phase, ControllerError> {
-    let generation = previous
-        .map_or(Some(Generation::MIN), |node| {
-            node.certificate.generation.checked_add(1)
-        })
-        .ok_or(ControllerError::GenerationExhausted)?;
-    Ok(Phase::NeedCertificate {
+pub fn new_certificate_phase(generation: Generation, replacement: Option<&str>) -> Phase {
+    Phase::NeedCertificate {
         generation,
         replacement_chain: replacement.map(str::to_owned),
         order_url: None,
-    })
+    }
 }
 
 // External effects are deliberately small and replayable. This boundary also
@@ -329,6 +313,50 @@ async fn advance(
 }
 
 impl<D: super::DnsProvider, A: super::CertificateAuthority> Controller<D, A> {
+    /// Common issuance/reuse plan for ordinary registration and handoff.
+    /// Even a chain being reused must receive a fresh generation if a
+    /// previously exposed, now-abandoned handoff reserved a later one.
+    pub(super) async fn certificate_phase(
+        &self,
+        desired: &NodeRegistration,
+        previous: Option<&StoredNode>,
+    ) -> Result<Phase, ControllerError> {
+        use super::GenerationRequest;
+
+        if let Some(previous) = previous
+            && previous.certificate.hostnames == desired.hostnames()
+            && previous.registration.same_key(desired)
+        {
+            let mut certificate = previous.certificate.clone();
+            certificate.generation = self
+                .generations
+                .reserve(
+                    desired.node_id(),
+                    GenerationRequest::Reuse {
+                        committed: certificate.generation,
+                    },
+                )
+                .await?;
+            return Ok(Phase::Prepared {
+                certificate,
+                renewal: previous.renewal.clone(),
+            });
+        }
+        let generation = self
+            .generations
+            .reserve(
+                desired.node_id(),
+                GenerationRequest::New {
+                    committed: previous.map(|node| node.certificate.generation),
+                },
+            )
+            .await?;
+        Ok(new_certificate_phase(
+            generation,
+            previous.and_then(|node| super::replacement_chain(node, desired)),
+        ))
+    }
+
     fn mutation_path(&self, node_id: &str) -> PathBuf {
         self.mutations_dir
             .join(format!("{}.json", encoded_node_id(node_id)))
@@ -497,6 +525,7 @@ impl<D: super::DnsProvider, A: super::CertificateAuthority> MutationIo for Contr
     async fn publish(&self, node: StoredNode) -> Result<(), ControllerError> {
         let node_id = node.registration.node_id().to_owned();
         let generation = node.certificate.generation;
+        let chain = node.certificate.chain_sha256();
         self.persist_node(&node).await?;
         self.telemetry.node_state(
             &node_id,
@@ -509,7 +538,7 @@ impl<D: super::DnsProvider, A: super::CertificateAuthority> MutationIo for Contr
         let previous = self.nodes.write().await.insert(node_id.clone(), node);
         if previous
             .as_ref()
-            .is_none_or(|old| old.certificate.generation != generation)
+            .is_none_or(|old| old.certificate.chain_sha256() != chain)
         {
             self.telemetry.certificate_issued();
         }
@@ -801,7 +830,11 @@ mod tests {
             .iter()
             .map(|name| (name.clone(), desired.tailscale_ip()))
             .collect();
-        let mutation = PendingMutation::registration(desired, Some(&old), None)?;
+        let mutation = PendingMutation::registration(
+            desired,
+            Some(&old),
+            new_certificate_phase(Generation::MIN.saturating_add(7), None),
+        );
         exercise_prefixes(&old, &mutation, &expected, 8, 11, true).await
     }
 
@@ -820,8 +853,11 @@ mod tests {
         let mutation = PendingMutation::registration(
             desired,
             Some(&old),
-            Some((old.certificate.clone(), None)),
-        )?;
+            Phase::Prepared {
+                certificate: old.certificate.clone(),
+                renewal: None,
+            },
+        );
         assert_eq!(
             mutation
                 .affected_names()
@@ -841,7 +877,7 @@ mod tests {
             "old.example.com".to_owned(),
             old.registration.tailscale_ip(),
         )]);
-        let mutation = PendingMutation::renewal(&old)?;
+        let mutation = PendingMutation::renewal(&old, Generation::MIN.saturating_add(7));
         exercise_prefixes(&old, &mutation, &expected, 8, 8, true).await
     }
 
@@ -851,7 +887,11 @@ mod tests {
         let identity = NodeIdentity::generate()?;
         let old = previous(registration("node", &["old.example.com"], &identity)?);
         let desired = registration("node", &["new.example.com"], &identity)?;
-        let pending = PendingMutation::registration(desired, Some(&old), None)?;
+        let pending = PendingMutation::registration(
+            desired,
+            Some(&old),
+            new_certificate_phase(Generation::MIN.saturating_add(7), None),
+        );
         for name in ["old.example.com", "new.example.com"] {
             assert!(pending.conflicts(&registration("other", &[name], &identity)?));
         }
@@ -876,7 +916,11 @@ mod tests {
         let changed = registration("node", &["second.example.com"], &identity)?;
         let other_key = NodeIdentity::generate()?;
         let impersonation = registration("node", &["second.example.com"], &other_key)?;
-        let pending = PendingMutation::registration(initial.clone(), None, None)?;
+        let pending = PendingMutation::registration(
+            initial.clone(),
+            None,
+            new_certificate_phase(Generation::MIN, None),
+        );
         assert!(matches!(
             pending.admit_registration(&initial, None),
             Err(ControllerError::PendingMutation(_))
@@ -893,8 +937,11 @@ mod tests {
         let prepared = PendingMutation::registration(
             initial,
             Some(&old),
-            Some((old.certificate.clone(), None)),
-        )?;
+            Phase::Prepared {
+                certificate: old.certificate.clone(),
+                renewal: None,
+            },
+        );
         assert!(matches!(
             prepared.admit_registration(&changed, Some(&old)),
             Err(ControllerError::PendingMutation(_))
@@ -907,7 +954,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let identity = NodeIdentity::generate()?;
         let current = previous(registration("node", &["name.example.com"], &identity)?);
-        let pending = PendingMutation::renewal(&current)?;
+        let pending = PendingMutation::renewal(&current, Generation::MIN.saturating_add(7));
         let mut desired = current.registration.clone();
         desired.set_installed_generation(None);
         let admission = pending.admit_registration(&desired, Some(&current))?;

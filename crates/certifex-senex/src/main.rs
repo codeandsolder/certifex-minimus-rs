@@ -1,5 +1,6 @@
 mod acme;
 mod cloudflare;
+mod generation;
 mod handoff;
 mod mutation;
 mod providers;
@@ -30,7 +31,8 @@ use certifex_core::{
 };
 use clap::Parser;
 use cloudflare::{Cloudflare, CloudflareError};
-use mutation::{PendingMutation, RegistrationAdmission};
+use generation::{GenerationLedger, GenerationRequest};
+use mutation::{PendingMutation, Phase, RegistrationAdmission};
 use providers::{CertificateAuthority, DnsProvider};
 use serde::{Deserialize, Serialize};
 use telemetry::Telemetry;
@@ -106,6 +108,7 @@ struct Controller<D = Cloudflare, A = AcmeIssuer> {
     issuer: A,
     nodes_dir: PathBuf,
     mutations_dir: PathBuf,
+    generations: GenerationLedger,
     nodes: RwLock<BTreeMap<String, StoredNode>>,
     handoffs_dir: PathBuf,
     handoffs: RwLock<BTreeMap<String, handoff::StoredHandoff>>,
@@ -499,6 +502,7 @@ impl<D: DnsProvider, A: CertificateAuthority> Controller<D, A> {
         fs::create_dir_all(&nodes_dir).await?;
         fs::create_dir_all(&mutations_dir).await?;
         fs::create_dir_all(&handoffs_dir).await?;
+        let generations = GenerationLedger::open(state_dir.join("generations")).await?;
         fs::File::open(&state_dir).await?.sync_all().await?;
         let mut nodes = BTreeMap::new();
         let mut entries = fs::read_dir(&nodes_dir).await?;
@@ -512,7 +516,7 @@ impl<D: DnsProvider, A: CertificateAuthority> Controller<D, A> {
             let stored = serde_json::from_slice::<StoredNode>(&fs::read(entry.path()).await?)?;
             nodes.insert(stored.registration.node_id().to_owned(), stored);
         }
-        let handoffs = handoff::load_handoffs(&handoffs_dir).await?;
+        let handoffs = handoff::load_handoffs(&handoffs_dir, unix_now()).await?;
         Ok(Self {
             domain,
             registrar_hostname,
@@ -521,6 +525,7 @@ impl<D: DnsProvider, A: CertificateAuthority> Controller<D, A> {
             issuer,
             nodes_dir,
             mutations_dir,
+            generations,
             nodes: RwLock::new(nodes),
             handoffs_dir,
             handoffs: RwLock::new(handoffs),
@@ -558,26 +563,24 @@ impl<D: DnsProvider, A: CertificateAuthority> Controller<D, A> {
         self.reject_hostname_conflicts(&registration).await?;
         self.guard_source_relinquish(&registration, old.as_ref())
             .await?;
-        let reused = if registration.hostnames().is_empty() {
+        let phase = if registration.hostnames().is_empty() {
             let Some(previous) = &old else {
                 if let Some(abandoned) = &superseded {
                     self.abandon_unpublished(abandoned).await?;
                 }
                 return Ok(RegistrationResponse::Deregistered);
             };
-            Some((previous.certificate.clone(), None))
-        } else if let Some(previous) = &old
-            && previous.certificate.hostnames == registration.hostnames()
-            && previous.registration.same_key(&registration)
-        {
-            Some((previous.certificate.clone(), previous.renewal.clone()))
+            Phase::Prepared {
+                certificate: previous.certificate.clone(),
+                renewal: None,
+            }
         } else {
-            None
+            self.certificate_phase(&registration, old.as_ref()).await?
         };
         let node_id = registration.node_id().to_owned();
         let installed_generation = registration.installed_generation();
         let deregistering = registration.hostnames().is_empty();
-        let mutation = PendingMutation::registration(registration, old.as_ref(), reused)?;
+        let mutation = PendingMutation::registration(registration, old.as_ref(), phase);
         if let Some(abandoned) = &superseded {
             self.issuer.cleanup_challenges(abandoned).await;
         }
@@ -653,7 +656,16 @@ impl<D: DnsProvider, A: CertificateAuthority> Controller<D, A> {
             .as_ref()
             .is_some_and(|schedule| schedule.renewal_due(now))
         {
-            self.run_mutation(PendingMutation::renewal(&stored)?)
+            let generation = self
+                .generations
+                .reserve(
+                    node_id,
+                    GenerationRequest::New {
+                        committed: Some(stored.certificate.generation),
+                    },
+                )
+                .await?;
+            self.run_mutation(PendingMutation::renewal(&stored, generation))
                 .await?;
         } else if schedule_refreshed {
             self.persist_node(&stored).await?;
