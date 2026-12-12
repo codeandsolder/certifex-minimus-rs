@@ -24,7 +24,7 @@ enum MutationKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
-enum Phase {
+pub(super) enum Phase {
     NeedCertificate {
         generation: Generation,
         replacement_chain: Option<String>,
@@ -59,17 +59,8 @@ impl PendingMutation {
         previous: Option<&StoredNode>,
         reused: Option<(CertificateBundle, Option<RenewalSchedule>)>,
     ) -> Result<Self, ControllerError> {
-        let remove_names = previous
-            .into_iter()
-            .flat_map(|node| {
-                node.registration
-                    .hostnames()
-                    .iter()
-                    .filter(|name| node.owns_hostname(name))
-            })
-            .filter(|name| !registration.hostnames().contains(name))
-            .cloned()
-            .collect();
+        let remove_names =
+            previous.map_or_else(Vec::new, |node| node.dropped_owned_names(&registration));
         let phase = if let Some((certificate, renewal)) = reused {
             Phase::Prepared {
                 certificate,
@@ -165,7 +156,7 @@ impl PendingMutation {
     }
 }
 
-fn new_certificate_phase(
+pub(super) fn new_certificate_phase(
     previous: Option<&StoredNode>,
     replacement: Option<&str>,
 ) -> Result<Phase, ControllerError> {
@@ -183,11 +174,7 @@ fn new_certificate_phase(
 
 // External effects are deliberately small and replayable. This boundary also
 // lets tests inject crashes after any successfully executed effect.
-trait MutationIo: Sync {
-    fn save(
-        &self,
-        mutation: &PendingMutation,
-    ) -> impl Future<Output = Result<(), ControllerError>> + Send;
+pub(super) trait CertificateIo: Sync {
     fn begin_order(
         &self,
         registration: &NodeRegistration,
@@ -202,6 +189,13 @@ trait MutationIo: Sync {
         &self,
         certificate: &CertificateBundle,
     ) -> impl Future<Output = Result<RenewalSchedule, ControllerError>> + Send;
+}
+
+trait MutationIo: CertificateIo {
+    fn save(
+        &self,
+        mutation: &PendingMutation,
+    ) -> impl Future<Output = Result<(), ControllerError>> + Send;
     fn ensure_a(
         &self,
         name: &str,
@@ -213,64 +207,99 @@ trait MutationIo: Sync {
     fn remove(&self, node_id: &str) -> impl Future<Output = Result<(), ControllerError>> + Send;
 }
 
-async fn advance(
-    io: &impl MutationIo,
-    mutation: &mut PendingMutation,
+// Certificate issuance is shared by ordinary mutations and handoffs. The
+// caller owns its durable journal and the publication policy.
+pub(super) trait CertificateJournal<I: CertificateIo>: Sync {
+    fn registration(&self) -> &NodeRegistration;
+    fn phase(&self) -> Result<&Phase, ControllerError>;
+    fn phase_mut(&mut self) -> Result<&mut Phase, ControllerError>;
+    fn save(&self, io: &I) -> impl Future<Output = Result<(), ControllerError>> + Send;
+}
+
+impl<I: MutationIo> CertificateJournal<I> for PendingMutation {
+    fn registration(&self) -> &NodeRegistration {
+        &self.registration
+    }
+
+    fn phase(&self) -> Result<&Phase, ControllerError> {
+        Ok(&self.phase)
+    }
+
+    fn phase_mut(&mut self) -> Result<&mut Phase, ControllerError> {
+        Ok(&mut self.phase)
+    }
+
+    async fn save(&self, io: &I) -> Result<(), ControllerError> {
+        io.save(self).await
+    }
+}
+
+pub(super) async fn advance_certificate<I: CertificateIo>(
+    io: &I,
+    journal: &mut (impl CertificateJournal<I> + Send),
 ) -> Result<(), ControllerError> {
-    // Each phase transition is persisted before any effect belonging to the
-    // next phase. An error is never interpreted as an absent journal.
+    // Persist the order URL before finalization, and the issued chain before
+    // requesting renewal metadata. Both effects can then be replayed.
     if let Phase::NeedCertificate {
         replacement_chain,
+        order_url: None,
+        ..
+    } = journal.phase()?
+    {
+        let url = io
+            .begin_order(journal.registration(), replacement_chain.as_deref())
+            .await?;
+        if let Phase::NeedCertificate { order_url, .. } = journal.phase_mut()? {
+            *order_url = Some(url);
+        }
+        journal.save(io).await?;
+    }
+    if let Phase::NeedCertificate {
+        generation,
         order_url,
         ..
-    } = &mut mutation.phase
+    } = journal.phase()?
     {
-        if order_url.is_none() {
-            let url = io
-                .begin_order(&mutation.registration, replacement_chain.as_deref())
-                .await?;
-            *order_url = Some(url);
-            io.save(mutation).await?;
-        }
-        let Phase::NeedCertificate {
-            generation,
-            order_url: Some(url),
-            ..
-        } = &mutation.phase
-        else {
-            return Err(ControllerError::InvalidMutation(
-                mutation.node_id().to_owned(),
-            ));
-        };
-        let chain = match io.finish_order(&mutation.registration, url).await {
+        let url = order_url.as_deref().ok_or_else(|| {
+            ControllerError::InvalidMutation(journal.registration().node_id().to_owned())
+        })?;
+        let chain = match io.finish_order(journal.registration(), url).await {
             Ok(chain) => chain,
             Err(error) => {
                 if matches!(&error, ControllerError::Acme(error) if error.order_unusable()) {
-                    if let Phase::NeedCertificate { order_url, .. } = &mut mutation.phase {
+                    if let Phase::NeedCertificate { order_url, .. } = journal.phase_mut()? {
                         *order_url = None;
                     }
-                    io.save(mutation).await?;
+                    journal.save(io).await?;
                 }
                 return Err(error);
             }
         };
-        mutation.phase = Phase::Issued {
-            certificate: CertificateBundle {
-                generation: *generation,
-                hostnames: mutation.registration.hostnames().to_vec(),
-                certificate_chain_pem: chain,
-            },
+        let certificate = CertificateBundle {
+            generation: *generation,
+            hostnames: journal.registration().hostnames().to_vec(),
+            certificate_chain_pem: chain,
         };
-        io.save(mutation).await?;
+        *journal.phase_mut()? = Phase::Issued { certificate };
+        journal.save(io).await?;
     }
-    if let Phase::Issued { certificate } = &mutation.phase {
+    if let Phase::Issued { certificate } = journal.phase()? {
         let renewal = io.renewal_schedule(certificate).await?;
-        mutation.phase = Phase::Prepared {
+        let prepared = Phase::Prepared {
             certificate: certificate.clone(),
             renewal: Some(renewal),
         };
-        io.save(mutation).await?;
+        *journal.phase_mut()? = prepared;
+        journal.save(io).await?;
     }
+    Ok(())
+}
+
+async fn advance(
+    io: &impl MutationIo,
+    mutation: &mut PendingMutation,
+) -> Result<(), ControllerError> {
+    advance_certificate(io, mutation).await?;
     let Phase::Prepared {
         certificate,
         renewal,
@@ -299,7 +328,7 @@ async fn advance(
     io.remove(mutation.node_id()).await
 }
 
-impl Controller {
+impl<D: super::DnsProvider, A: super::CertificateAuthority> Controller<D, A> {
     fn mutation_path(&self, node_id: &str) -> PathBuf {
         self.mutations_dir
             .join(format!("{}.json", encoded_node_id(node_id)))
@@ -403,9 +432,9 @@ impl Controller {
         }
     }
 
-    pub(super) async fn recover_pending_mutations(&self) -> Result<(), ControllerError> {
+    pub(super) async fn recover_pending_mutations(&self, now: i64) -> Result<(), ControllerError> {
         for mutation in self.pending_mutations().await? {
-            if mutation.retry_after > unix_now() {
+            if mutation.retry_after > now {
                 continue;
             }
             let node_id = mutation.node_id().to_owned();
@@ -418,11 +447,36 @@ impl Controller {
 
     pub(super) async fn recover_before_mutation(&self) -> Result<(), ControllerError> {
         self.recover_committing_handoffs(None).await?;
-        self.recover_pending_mutations().await
+        self.recover_pending_mutations(unix_now()).await
     }
 }
 
-impl MutationIo for Controller {
+impl<D: super::DnsProvider, A: super::CertificateAuthority> CertificateIo for Controller<D, A> {
+    async fn begin_order(
+        &self,
+        registration: &NodeRegistration,
+        replacement: Option<&str>,
+    ) -> Result<String, ControllerError> {
+        self.issuer.begin_order(registration, replacement).await
+    }
+
+    async fn finish_order(
+        &self,
+        registration: &NodeRegistration,
+        url: &str,
+    ) -> Result<String, ControllerError> {
+        self.issuer.finish_order(registration, url).await
+    }
+
+    async fn renewal_schedule(
+        &self,
+        certificate: &CertificateBundle,
+    ) -> Result<RenewalSchedule, ControllerError> {
+        self.issuer.renewal_schedule(certificate).await
+    }
+}
+
+impl<D: super::DnsProvider, A: super::CertificateAuthority> MutationIo for Controller<D, A> {
     async fn save(&self, mutation: &PendingMutation) -> Result<(), ControllerError> {
         durable_replace(
             &self.mutation_path(mutation.node_id()),
@@ -432,40 +486,12 @@ impl MutationIo for Controller {
         Ok(())
     }
 
-    async fn begin_order(
-        &self,
-        registration: &NodeRegistration,
-        replacement: Option<&str>,
-    ) -> Result<String, ControllerError> {
-        let order = self.issuer.begin_order(registration, replacement).await?;
-        Ok(order.url().to_owned())
-    }
-
-    async fn finish_order(
-        &self,
-        registration: &NodeRegistration,
-        url: &str,
-    ) -> Result<String, ControllerError> {
-        let mut order = self.issuer.resume_order(url).await?;
-        Ok(self.issuer.finish_order(registration, &mut order).await?)
-    }
-
-    async fn renewal_schedule(
-        &self,
-        certificate: &CertificateBundle,
-    ) -> Result<RenewalSchedule, ControllerError> {
-        Ok(self
-            .issuer
-            .renewal_schedule(&certificate.certificate_chain_pem, None)
-            .await?)
-    }
-
     async fn ensure_a(&self, name: &str, ip: IpAddr) -> Result<(), ControllerError> {
-        Ok(self.cloudflare.ensure_a(name, ip).await?)
+        self.dns.ensure_a(name, ip).await
     }
 
     async fn delete_a(&self, name: &str) -> Result<(), ControllerError> {
-        Ok(self.cloudflare.delete_owned_a(name).await?)
+        self.dns.delete_a(name).await
     }
 
     async fn publish(&self, node: StoredNode) -> Result<(), ControllerError> {
@@ -509,7 +535,6 @@ impl MutationIo for Controller {
 mod tests {
     use std::{
         collections::BTreeMap,
-        mem::DropGuard,
         sync::{
             Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -573,12 +598,7 @@ mod tests {
         }
     }
 
-    impl MutationIo for FaultIo {
-        async fn save(&self, mutation: &PendingMutation) -> Result<(), ControllerError> {
-            durable_replace(&self.journal(), &serde_json::to_vec(mutation)?).await?;
-            self.checkpoint()
-        }
-
+    impl CertificateIo for FaultIo {
         fn begin_order(
             &self,
             _registration: &NodeRegistration,
@@ -626,6 +646,13 @@ mod tests {
                 ari_window_start: None,
                 ari_window_end: None,
             })
+        }
+    }
+
+    impl MutationIo for FaultIo {
+        async fn save(&self, mutation: &PendingMutation) -> Result<(), ControllerError> {
+            durable_replace(&self.journal(), &serde_json::to_vec(mutation)?).await?;
+            self.checkpoint()
         }
 
         async fn ensure_a(&self, name: &str, ip: IpAddr) -> Result<(), ControllerError> {
@@ -696,16 +723,12 @@ mod tests {
         // Prefix zero is the uninterrupted reference. Every other prefix
         // loses the result *after* the external/durable effect has occurred.
         for fail_after in 0..=expected_steps {
-            let directory = std::env::temp_dir().join(format!(
-                "certifex-mutation-prefix-{:016x}",
-                fastrand::u64(..)
-            ));
-            fs::create_dir(&directory).await?;
-            let cleanup = DropGuard::new(directory, |path: PathBuf| {
-                let _ = std::fs::remove_dir_all(path);
-            });
+            let temporary = tempfile::Builder::new()
+                .prefix("certifex-mutation-prefix-")
+                .tempdir()?;
+            let cleanup = temporary.path();
             let io = FaultIo {
-                directory: (*cleanup).clone(),
+                directory: cleanup.to_path_buf(),
                 state: Mutex::new(ExternalState {
                     dns: old
                         .registration

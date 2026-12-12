@@ -2,6 +2,7 @@ mod acme;
 mod cloudflare;
 mod handoff;
 mod mutation;
+mod providers;
 mod telemetry;
 
 use std::{
@@ -30,6 +31,7 @@ use certifex_core::{
 use clap::Parser;
 use cloudflare::{Cloudflare, CloudflareError};
 use mutation::{PendingMutation, RegistrationAdmission};
+use providers::{CertificateAuthority, DnsProvider};
 use serde::{Deserialize, Serialize};
 use telemetry::Telemetry;
 use thiserror::Error;
@@ -96,12 +98,12 @@ struct AppState {
     controller: Arc<Controller>,
 }
 
-struct Controller {
+struct Controller<D = Cloudflare, A = AcmeIssuer> {
     domain: String,
     registrar_hostname: String,
     telemetry: Telemetry,
-    cloudflare: Cloudflare,
-    issuer: AcmeIssuer,
+    dns: D,
+    issuer: A,
     nodes_dir: PathBuf,
     mutations_dir: PathBuf,
     nodes: RwLock<BTreeMap<String, StoredNode>>,
@@ -127,6 +129,15 @@ impl StoredNode {
             .iter()
             .any(|candidate| candidate == name)
             && !self.released_hostnames.contains(name)
+    }
+
+    fn dropped_owned_names(&self, desired: &NodeRegistration) -> Vec<String> {
+        self.registration
+            .hostnames()
+            .iter()
+            .filter(|name| self.owns_hostname(name) && !desired.hostnames().contains(name))
+            .cloned()
+            .collect()
     }
 }
 
@@ -177,6 +188,8 @@ enum ControllerError {
         expected: Generation,
         actual: Generation,
     },
+    #[error("handoff `{0}` activation acknowledges a different certificate chain")]
+    HandoffActivationCertificateMismatch(String),
     #[error("node `{0}` has an approved hostname handoff awaiting activation")]
     HandoffTargetBusy(String),
     #[error("node `{0}` has a durable mutation awaiting completion")]
@@ -218,7 +231,8 @@ impl ControllerError {
             | Self::HandoffTargetBusy(_)
             | Self::HandoffNotPrepared(_)
             | Self::HandoffActivationTargetMismatch { .. }
-            | Self::HandoffActivationGenerationMismatch { .. } => StatusCode::CONFLICT,
+            | Self::HandoffActivationGenerationMismatch { .. }
+            | Self::HandoffActivationCertificateMismatch(_) => StatusCode::CONFLICT,
             Self::Cloudflare(_) | Self::Acme(_) => StatusCode::BAD_GATEWAY,
             Self::PendingMutation(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::GenerationExhausted
@@ -469,13 +483,13 @@ async fn register(
     .map_err(|error| (error.status(), error.to_string()))
 }
 
-impl Controller {
+impl<D: DnsProvider, A: CertificateAuthority> Controller<D, A> {
     async fn load(
         domain: String,
         registrar_hostname: String,
         state_dir: PathBuf,
-        cloudflare: Cloudflare,
-        issuer: AcmeIssuer,
+        dns: D,
+        issuer: A,
         telemetry: Telemetry,
     ) -> Result<Self, ControllerError> {
         let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -484,6 +498,7 @@ impl Controller {
         let mutations_dir = state_dir.join("mutations");
         fs::create_dir_all(&nodes_dir).await?;
         fs::create_dir_all(&mutations_dir).await?;
+        fs::create_dir_all(&handoffs_dir).await?;
         fs::File::open(&state_dir).await?.sync_all().await?;
         let mut nodes = BTreeMap::new();
         let mut entries = fs::read_dir(&nodes_dir).await?;
@@ -502,7 +517,7 @@ impl Controller {
             domain,
             registrar_hostname,
             telemetry,
-            cloudflare,
+            dns,
             issuer,
             nodes_dir,
             mutations_dir,
@@ -582,55 +597,6 @@ impl Controller {
         Ok(response)
     }
 
-    async fn certificate_for_registration(
-        &self,
-        registration: &NodeRegistration,
-        previous: Option<&StoredNode>,
-    ) -> Result<(CertificateBundle, Option<RenewalSchedule>), ControllerError> {
-        let same_key =
-            previous.is_some_and(|previous| previous.registration.same_key(registration));
-        match previous {
-            Some(previous)
-                if previous.certificate.hostnames == registration.hostnames() && same_key =>
-            {
-                let mut renewal = previous.renewal.clone();
-                let now = unix_now();
-                if renewal
-                    .as_ref()
-                    .is_none_or(|schedule| schedule.ari_refresh_due(now))
-                {
-                    renewal = Some(
-                        self.issuer
-                            .renewal_schedule(
-                                &previous.certificate.certificate_chain_pem,
-                                renewal.as_ref(),
-                            )
-                            .await?,
-                    );
-                }
-                // Registration is a reconciliation path, not the renewal scheduler.
-                // Retrying a due renewal here couples the node retry cadence (30s by default)
-                // to ACME issuance and can hammer the CA after a terminal/rate-limit error.
-                // The registrar's maintenance loop owns renewal attempts.
-                Ok((previous.certificate.clone(), renewal))
-            }
-            Some(previous) => {
-                let replacement = replacement_chain(previous, registration);
-                self.issue_bundle(
-                    registration,
-                    previous
-                        .certificate
-                        .generation
-                        .checked_add(1)
-                        .ok_or(ControllerError::GenerationExhausted)?,
-                    replacement,
-                )
-                .await
-            }
-            None => self.issue_bundle(registration, Generation::MIN, None).await,
-        }
-    }
-
     async fn maintain_renewals(&self) {
         let _serial = self.reconcile.lock().await;
         if let Err(error) = self.recover_before_mutation().await {
@@ -650,7 +616,10 @@ impl Controller {
         let Some(mut stored) = self.nodes.read().await.get(node_id).cloned() else {
             return Ok(());
         };
-        if stored.registration.hostnames().is_empty() || !stored.released_hostnames.is_empty() {
+        if stored.registration.hostnames().is_empty()
+            || !stored.released_hostnames.is_empty()
+            || self.has_ready_handoff_target(node_id).await
+        {
             return Ok(());
         }
         if self
@@ -668,7 +637,7 @@ impl Controller {
         {
             stored.renewal = Some(
                 self.issuer
-                    .renewal_schedule(
+                    .refresh_schedule(
                         &stored.certificate.certificate_chain_pem,
                         stored.renewal.as_ref(),
                     )
@@ -725,38 +694,6 @@ impl Controller {
         }
         drop(nodes);
         Ok(())
-    }
-
-    async fn issue_bundle(
-        &self,
-        registration: &NodeRegistration,
-        generation: Generation,
-        replaces_certificate_chain_pem: Option<&str>,
-    ) -> Result<(CertificateBundle, Option<RenewalSchedule>), ControllerError> {
-        info!(
-            node_id = %registration.node_id(),
-            names = registration.hostnames().len(),
-            %generation,
-            "issuing certificate"
-        );
-        let certificate_chain_pem = self
-            .issuer
-            .issue(registration, replaces_certificate_chain_pem)
-            .await?;
-        let renewal = Some(
-            self.issuer
-                .renewal_schedule(&certificate_chain_pem, None)
-                .await?,
-        );
-        self.telemetry.certificate_issued();
-        Ok((
-            CertificateBundle {
-                generation,
-                hostnames: registration.hostnames().to_vec(),
-                certificate_chain_pem,
-            },
-            renewal,
-        ))
     }
 
     async fn persist_node(&self, node: &StoredNode) -> Result<(), ControllerError> {
@@ -1012,33 +949,31 @@ mod tests {
 
     #[tokio::test]
     async fn durable_replace_replaces_state_without_leaving_temp_files() -> io::Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "certifex-registrar-state-{:016x}",
-            fastrand::u64(..)
-        ));
-        fs::create_dir_all(&directory).await?;
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-registrar-state-")
+            .tempdir()?;
+        let directory = temporary.path();
         let path = directory.join("node.json");
 
         durable_replace(&path, b"one").await?;
         durable_replace(&path, b"two").await?;
         assert_eq!(fs::read(&path).await?, b"two");
-        let mut entries = fs::read_dir(&directory).await?;
+        let mut entries = fs::read_dir(directory).await?;
         let mut count = 0;
         while entries.next_entry().await?.is_some() {
             count += 1;
         }
         assert_eq!(count, 1);
 
-        fs::remove_dir_all(directory).await
+        Ok(())
     }
 
     #[tokio::test]
     async fn cancelled_durable_replace_removes_temporary_file() -> io::Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "certifex-registrar-cancel-{:016x}",
-            fastrand::u64(..)
-        ));
-        fs::create_dir_all(&directory).await?;
+        let temporary = tempfile::Builder::new()
+            .prefix("certifex-registrar-cancel-")
+            .tempdir()?;
+        let directory = temporary.path();
         let path = directory.join("node.json");
 
         // The first poll creates the temp file before it starts async writing.
@@ -1048,14 +983,8 @@ mod tests {
         drop(future);
 
         assert!(!path.exists());
-        assert!(
-            fs::read_dir(&directory)
-                .await?
-                .next_entry()
-                .await?
-                .is_none()
-        );
-        fs::remove_dir_all(directory).await
+        assert!(fs::read_dir(directory).await?.next_entry().await?.is_none());
+        Ok(())
     }
 
     #[test]
@@ -1099,3 +1028,6 @@ mod tests {
         assert!(parse_cloudflare_token_json("not-json", "test").is_err());
     }
 }
+
+#[cfg(test)]
+mod controller_tests;

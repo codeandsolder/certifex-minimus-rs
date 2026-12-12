@@ -109,13 +109,17 @@ A service hostname can move between Certifex nodes without first deleting its DN
 1. Add the service to the destination node config, but leave the source config unchanged.
 2. On the destination, run `certifex-iuvenis --offer-handoff` with the same `--config` and `--state-dir` used by its service. The command prints an `offer_id`, the source node IDs, and the hostnames that would move.
 3. On each printed source node, run `certifex-iuvenis --approve-handoff <offer_id>` with that node's normal config/state paths. The command signs the source's current hostname set with its existing node key; approval is accepted only from the source node's registered Tailscale address and only while its current config still contains every hostname it is authorizing.
-4. The destination's normal reconciliation loop obtains, validates, installs, and hot-loads the prepared certificate, then sends a dedicated handoff activation acknowledgment carrying the offer ID and prepared generation. The registrar durably releases ownership from the source, assigns it to the destination, and updates the A record only after that acknowledgment.
+4. The destination's normal reconciliation loop obtains, validates, installs, and hot-loads the prepared certificate, then sends a dedicated handoff activation acknowledgment carrying the offer ID, prepared generation and SHA-256 digest of the exact PEM certificate chain. The registrar durably releases ownership from the source, assigns it to the destination, and updates the A record only after that acknowledgment.
 5. After the commit, keep the source serving long enough for cached DNS answers to age out, then remove the moved service from the source config. Its next successful reconciliation replaces the old multi-SAN certificate without touching the destination's DNS record.
 
 The offer is bound to the destination node ID, Tailscale address, requested hostname set, and CSR public key. Final approval rechecks the complete ownership set; once ready, the handoff reserves the destination's entire requested hostname set, including names that were free when the offer was created. Ready offers survive registrar restarts so a competing node cannot race the transfer. Inactive pre-activation offers expire after seven days without progress. Once the destination explicitly activates the prepared certificate, the registrar durably marks the handoff as committing before changing ownership or DNS; that recovery record does not expire until the idempotent commit finishes. A source that has approved a handoff is prevented from relinquishing the transferred name through ordinary config reconciliation until the destination activates it.
 
-Handoff journals use explicit awaiting-approvals, approved, prepared and
-committing phases. Before upgrading a registrar from the earlier boolean/optional
+Handoff journals use explicit awaiting-approvals, approved, issuing, prepared and
+committing phases. Issuing persists the ACME order URL before finalization and
+the certificate chain before requesting renewal metadata. Recovery resumes
+the recorded order rather than creating a second finalized order. Activation
+requires the digest of the exact chain, even if a stale chain has the same
+generation. Upgrade Senex and Iuvenis together for this wire contract. Before upgrading a registrar from the earlier boolean/optional
 handoff format, finish or explicitly abandon inactive offers with the old version
 and verify that its handoffs directory contains no pending JSON records. Never
 discard a committing journal. The new registrar rejects the old journal shape
@@ -181,6 +185,19 @@ The units use:
 - a strict filesystem/kernel sandbox;
 - no capabilities for `senex`;
 - only `CAP_NET_BIND_SERVICE` for `iuvenis` so it can bind 443 without running as root.
+
+### State durability and supported platform
+
+Linux with a local filesystem supporting atomic rename, hard links and file/
+directory synchronization is the supported deployment. Durable state replaces
+files within the same directory and synchronizes the directory after publication.
+Private node keys and ACME account credentials are initially published on Unix
+through exclusively created mode-0600 temporary files and no-overwrite hard
+links. The state directory must itself be private (as provided by the systemd
+units). Non-Unix secret writers currently use ordinary file writes; they do not
+provide equivalent atomic publication, no-overwrite or permission guarantees.
+Do not use the non-Unix implementations for production until those guarantees
+are implemented and tested.
 
 ## Security boundary
 

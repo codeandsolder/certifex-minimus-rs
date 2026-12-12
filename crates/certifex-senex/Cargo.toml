@@ -31,3 +31,4 @@ workspace = true
 
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+tempfile = "3.27.0"

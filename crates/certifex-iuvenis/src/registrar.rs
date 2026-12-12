@@ -292,6 +292,7 @@ mod tests {
             node_id: "new".to_owned().try_into()?,
             tailscale_ip: IpAddr::from([100, 64, 0, 3]).try_into()?,
             generation: Generation::MIN.saturating_add(7),
+            certificate_sha256: [7; 32],
         };
         let endpoint = format!("http://{address}/v1/handoff/activate");
         assert_eq!(
