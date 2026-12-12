@@ -247,14 +247,14 @@ async fn prepare_certificate<I: HandoffIssuanceIo>(
             certificate,
             renewal,
         },
-    } = handoff.phase
+    } = &handoff.phase
     else {
         return Err(ControllerError::InvalidHandoff(handoff.id.clone()));
     };
     handoff.phase = HandoffPhase::Prepared {
         bundle: PreparedHandoff {
-            certificate,
-            renewal,
+            certificate: certificate.clone(),
+            renewal: renewal.clone(),
         },
     };
     handoff.updated_at = unix_now();
