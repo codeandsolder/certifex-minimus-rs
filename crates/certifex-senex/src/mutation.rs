@@ -432,9 +432,9 @@ impl<D: super::DnsProvider, A: super::CertificateAuthority> Controller<D, A> {
         }
     }
 
-    pub(super) async fn recover_pending_mutations(&self) -> Result<(), ControllerError> {
+    pub(super) async fn recover_pending_mutations(&self, now: i64) -> Result<(), ControllerError> {
         for mutation in self.pending_mutations().await? {
-            if mutation.retry_after > unix_now() {
+            if mutation.retry_after > now {
                 continue;
             }
             let node_id = mutation.node_id().to_owned();
@@ -447,7 +447,7 @@ impl<D: super::DnsProvider, A: super::CertificateAuthority> Controller<D, A> {
 
     pub(super) async fn recover_before_mutation(&self) -> Result<(), ControllerError> {
         self.recover_committing_handoffs(None).await?;
-        self.recover_pending_mutations().await
+        self.recover_pending_mutations(unix_now()).await
     }
 }
 

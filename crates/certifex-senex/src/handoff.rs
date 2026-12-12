@@ -681,7 +681,7 @@ impl<D: super::DnsProvider, A: super::CertificateAuthority> Controller<D, A> {
     ) -> Result<HandoffActivationResponse, ControllerError> {
         self.recover_committing_handoffs(Some(&activation.offer_id))
             .await?;
-        self.recover_pending_mutations().await?;
+        self.recover_pending_mutations(unix_now()).await?;
         let handoff = self
             .handoffs
             .read()

@@ -254,3 +254,52 @@ async fn renewal_without_ari_survives_restart_and_keeps_dns() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn ordinary_registration_recovery_respects_backoff_and_reservation() -> TestResult {
+    let fixture = Fixture::new()?;
+    let registration = registration(&NodeIdentity::generate()?, "node", 1, &["svc.example.com"])?;
+    let competing = self::registration(
+        &NodeIdentity::generate()?,
+        "competitor",
+        2,
+        &["svc.example.com"],
+    )?;
+    let controller = fixture.load().await?;
+    fixture
+        .ca
+        .lose_finalize_response
+        .store(true, Ordering::SeqCst);
+    assert!(controller.reconcile(registration.clone()).await.is_err());
+    drop(controller);
+
+    let controller = fixture.load().await?;
+    assert!(matches!(
+        controller.reconcile(competing).await,
+        Err(ControllerError::PendingMutation(_))
+    ));
+    assert!(fixture.dns.records.lock().await.is_empty());
+    assert_eq!(fixture.ca.orders.lock().await.len(), 1);
+    // The production recovery entry point accepts the observed wall clock.
+    // Advance it past the persisted deadline without sleeping or editing state.
+    controller.recover_pending_mutations(i64::MAX).await?;
+    let RegistrationResponse::Install { certificate } =
+        controller.reconcile(registration.clone()).await?
+    else {
+        return Err(io::Error::other("expected recovered certificate").into());
+    };
+    assert_eq!(certificate.generation, Generation::MIN);
+    assert_eq!(fixture.ca.orders.lock().await.len(), 1);
+    assert_eq!(
+        *fixture.dns.records.lock().await,
+        BTreeMap::from([("svc.example.com".to_owned(), registration.tailscale_ip())])
+    );
+    assert!(
+        fs::read_dir(&controller.mutations_dir)
+            .await?
+            .next_entry()
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
