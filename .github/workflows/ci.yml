@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   check:
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@77fd8dbd572a05225a81f9bba88c0e4351cf8762 # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@4350560ea8ef6ebdb7f0230178e44563e12838be # main
     with:
       command: |
         cargo fmt --all -- --check
