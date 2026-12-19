@@ -24,6 +24,6 @@ jobs:
         [{"name":"workspace-debug","cargo":["--locked","--workspace","--all-features"],"doctests":["--locked","-p","certifex-core","--all-features"]}]
 
   strict-rust:
-    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@dc67f7b34f37419f0e1e6810710dd5d243f90e78 # main
+    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@4c83983477cb7c90bdefaba06e5d5e5f82fd56fb # main
     with:
       cargo-args: "--locked --workspace --all-targets --all-features"
