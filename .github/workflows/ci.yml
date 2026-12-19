@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   check:
-    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@4350560ea8ef6ebdb7f0230178e44563e12838be # main
+    uses: codeandsolder/ci-workflows/.github/workflows/rust-sccache.yml@40ece87f7a2c127f4842e1cacb83447424e640f0 # main
     with:
       command: |
         cargo fmt --all -- --check
@@ -24,6 +24,6 @@ jobs:
         [{"name":"workspace-debug","cargo":["--locked","--workspace","--all-features"],"doctests":["--locked","-p","certifex-core","--all-features"]}]
 
   strict-rust:
-    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@76c24e356adda503aea4af491b1ce70ec55afe4a # main
+    uses: codeandsolder/rust-skills2/.github/workflows/strict-rust.yml@dc67f7b34f37419f0e1e6810710dd5d243f90e78 # main
     with:
       cargo-args: "--locked --workspace --all-targets --all-features"
