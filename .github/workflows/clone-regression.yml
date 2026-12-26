@@ -15,4 +15,4 @@ permissions:
 
 jobs:
   duplicates:
-    uses: codeandsolder/ci-workflows/.github/workflows/clone-regression.yml@dafd25b8f22a009dd91cb91551ce9ce513e8bbf0 # main
+    uses: codeandsolder/ci-workflows/.github/workflows/clone-regression.yml@736961f4e98ba796ae0d317296476434da4c1db8 # main
